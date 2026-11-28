@@ -82,6 +82,7 @@ async function wav(candidate, timbres) {
   view.setUint16(34, 32, true)
   name(36, 'data')
   view.setUint32(40, frames * 8, true)
+  let samplePeak = 0
   const synth = new JSSynth.Synthesizer()
   synth.init(sampleRate, {initialGain:0.7, midiBankSelect:'gs'})
   try {
@@ -95,13 +96,16 @@ async function wav(candidate, timbres) {
       const length = Math.min(left.length, frames - start)
       for (let index = 0; index < length; index++) {
         const offset = 44 + (start + index) * 8
-        view.setFloat32(offset, left[index], true)
-        view.setFloat32(offset + 4, right[index], true)
+        const l = left[index]
+        const r = right[index]
+        samplePeak = Math.max(samplePeak, Math.abs(l), Math.abs(r))
+        view.setFloat32(offset, l, true)
+        view.setFloat32(offset + 4, r, true)
       }
     }
     synth.stopPlayer()
   } finally { synth.close() }
-  return {bytes, duration}
+  return {bytes, duration, samplePeak}
 }
 
 function ffmpeg(...args) {
@@ -117,9 +121,24 @@ function measure(path, filters) {
   const result = ffmpeg('-loglevel', 'info', '-i', path, '-af', filters, '-f', 'null', '-').split('Summary:').at(-1)
   const loudness = Number(result.match(/I:\s+([-\d.]+) LUFS/)?.[1])
   const peak = Number(result.match(/Peak:\s+([-\d.]+) dBFS/)?.[1])
-  if (!Number.isFinite(loudness) || !Number.isFinite(peak) || loudness <= -65)
-    throw new Error(path + ' 的响度无法测量，可能静音或音量过低。')
-  return {loudness, peak}
+  return Number.isFinite(loudness) && Number.isFinite(peak) && loudness > -65
+    ? {loudness, peak}
+    : null
+}
+
+function measureWave(path, filters, samplePeak) {
+  const initial = measure(path, filters + ',ebur128=peak=true')
+  if (initial) return {...initial, filters, preGainDb:0}
+  const inputPeakDbfs = 20 * Math.log10(samplePeak)
+  if (Number.isFinite(inputPeakDbfs) && inputPeakDbfs >= -110) {
+    const preGainDb = Math.min(60, Math.max(0, -12 - inputPeakDbfs))
+    if (preGainDb > 0) {
+      const boosted = filters + ',volume=' + preGainDb.toFixed(3) + 'dB'
+      const recovered = measure(path, boosted + ',ebur128=peak=true')
+      if (recovered) return {...recovered, filters:boosted, preGainDb}
+    }
+  }
+  throw new Error(path + ' 的响度无法测量。')
 }
 
 async function measured(stage, context, work) {
@@ -146,18 +165,18 @@ async function render(score, listening, catalog, notify) {
       notify('合成 ' + candidate.label + ' · ' + (rendered.length + 1) + ' / ' + listening.length)
       const started = performance.now()
       const step = await measured('candidate_synthesis', {candidateId:candidate.id, label:candidate.label}, async () => {
-        const {bytes, duration} = await wav(score.candidates[candidate.arrangementIndex], timbres)
+        const {bytes, duration, samplePeak} = await wav(score.candidates[candidate.arrangementIndex], timbres)
         const path = candidate.label + '.wav'
         engine.FS.writeFile(path, bytes)
         const filters = 'atrim=end=' + duration.toFixed(6) + ',afade=t=out:st=' + (duration - 0.15).toFixed(6) + ':d=0.15'
-        const {loudness, peak} = measure(path, filters + ',ebur128=peak=true')
-        return {path, candidate, duration, filters, loudness, peak, synthesisMs:performance.now() - started}
+        const calibration = measureWave(path, filters, samplePeak)
+        return {path, candidate, duration, ...calibration, synthesisMs:performance.now() - started}
       })
       rendered.push(step)
     }
     const target = Math.min(-18, ...rendered.map(({loudness, peak}) => loudness - 2 - peak))
     const results = []
-    for (const {path, candidate, duration, filters, loudness, synthesisMs} of rendered) {
+    for (const {path, candidate, duration, filters, loudness, preGainDb, synthesisMs} of rendered) {
       notify('编码 ' + candidate.label + ' · ' + (results.length + 1) + ' / ' + listening.length)
       results.push(await measured('mp3_encode', {candidateId:candidate.id, label:candidate.label}, () => {
         const started = performance.now()
@@ -165,12 +184,12 @@ async function render(score, listening, catalog, notify) {
         ffmpeg('-loglevel', 'error', '-i', path, '-af', filters + ',volume=' + (target - loudness).toFixed(3) + 'dB',
           '-c:a', 'libmp3lame', '-q:a', '2', '-metadata', 'title=' + candidate.label, mp3)
         const result = measure(mp3, 'ebur128=peak=true')
-        if (Math.abs(result.loudness - target) > 1.1 || result.peak >= -0.3)
+        if (!result || Math.abs(result.loudness - target) > 1.1 || result.peak >= -0.3)
           throw new Error('试听 ' + candidate.label + ' 的响度或峰值异常。')
         return {
           id:candidate.id, audio:new Blob([engine.FS.readFile(mp3)], {type:'audio/mpeg'}),
           render:{durationSeconds:duration, synthesisMs, encodingMs:performance.now() - started,
-            targetLufs:target, lufs:result.loudness, peakDbfs:result.peak}
+            targetLufs:target, lufs:result.loudness, peakDbfs:result.peak, preGainDb}
         }
       }))
     }

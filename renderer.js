@@ -29,7 +29,7 @@ function renderInWorker(job, catalog, resources, update, context) {
   return new Promise((resolve, reject) => {
     // The native audio libraries keep memory between invocations. Each photo uses a
     // fresh Worker, sharing the immutable soundfont and compiled codec instead.
-    const worker = new Worker(new URL('./render-worker.js?v=3', import.meta.url))
+    const worker = new Worker(new URL('./render-worker.js?v=4', import.meta.url))
     const timeout = setTimeout(() => finish(new Error('音频合成超时，可以重试。')), 180000)
     function finish(error, results) {
       clearTimeout(timeout)

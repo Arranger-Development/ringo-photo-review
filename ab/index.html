@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://*.aliyuncs.com; img-src 'self' blob:; media-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Ringo · 新旧盲听</title>
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="blind.css">
+</head>
+<body>
+<main>
+  <header class="masthead">
+    <div class="brand">Ringo</div>
+    <h1>照片编配听评</h1>
+    <nav aria-label="工作模式">
+      <a href="../?mode=single">单图验证</a>
+      <a href="../?mode=review">批量听评</a>
+      <a href="./" aria-current="page">新旧盲听</a>
+    </nav>
+  </header>
+  <div class="workspace">
+    <aside class="panel stack">
+      <form id="generate-ab">
+        <h2>生成新旧对照</h2>
+        <label>选择一张照片<input id="photo" type="file" accept="image/jpeg,image/png"></label>
+        <img id="source-photo" class="source-photo" alt="" hidden>
+        <label>百炼 API Key<input id="key" type="password" required autocomplete="off" spellcheck="false"></label>
+        <label>每组候选<select id="count"><option value="4">4 套</option><option value="6">6 套</option></select></label>
+        <details>
+          <summary>百炼接入设置</summary>
+          <label>模型 ID<input id="model" value="qwen3.8-flash" required></label>
+          <label>Base URL<input id="endpoint" type="url" value="https://dashscope.aliyuncs.com/compatible-mode/v1" required></label>
+        </details>
+        <button type="submit" id="run" class="primary" disabled>生成两组盲听</button>
+        <p class="muted">每组一次读图、一次编配，使用同一张照片和同一个模型。</p>
+        <p id="progress" class="status" role="status">正在读取本地记录…</p>
+      </form>
+      <label id="history-field" hidden>盲听记录<select id="history"></select></label>
+    </aside>
+    <section class="panel card stack" aria-label="盲听与评分">
+      <div id="empty" class="empty">
+        <h2>两组完成后即可盲听</h2>
+        <p>两个版本会随机放在 A 组和 B 组。听完可以保存评分，再揭晓版本。</p>
+      </div>
+      <form id="ratings" hidden>
+        <div id="groups" class="comparison-groups"></div>
+        <label>整体更喜欢哪一组
+          <select id="preference"><option value="">暂不选择</option><option>A 组</option><option>B 组</option><option>差不多</option></select>
+        </label>
+        <div class="deck-actions">
+          <button type="submit" class="primary">保存评分</button>
+          <button type="button" id="reveal">揭晓版本</button>
+        </div>
+        <p id="rating-status" class="status" role="status"></p>
+      </form>
+      <section id="answer" class="stack library" hidden aria-label="版本与音乐方向"></section>
+    </section>
+  </div>
+</main>
+<script type="module" src="blind.js?v=3"></script>
+</body>
+</html>

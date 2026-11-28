@@ -1,3 +1,4 @@
+import {attachDirectionIds, directionPlanSchema, directionPrompt, guidedScorePrompt, splitDirectionIds, validatePlan} from './ab/directions.js'
 import {duration, hash, id, loadSpecs, makeListening, normalizeModelScore, noteFields, now,
   scoreIssues, validateIntent} from './score.js'
 import {put} from './storage.js?v=2'
@@ -24,14 +25,16 @@ function imageData(blob) {
   })
 }
 
-async function fetchReply(config, phase, prompt, schema, content, job, changed, extra = {}) {
+const saveRun = job => put('runs', job.id, job)
+
+async function fetchReply(config, phase, prompt, schema, content, job, changed, extra, {schemaName, persist}) {
   const payload = {
     model: config.model,
     messages: [{role:'system', content:prompt}, {role:'user', content}],
     enable_thinking:false,
     stream:false,
-    response_format:{type:'json_schema', json_schema:{name:phase === 'intent'
-      ? 'photo_music_intent' : 'photo_arrangements_compact', strict:true, schema}}
+    response_format:{type:'json_schema', json_schema:{name:schemaName ?? (phase === 'intent'
+      ? 'photo_music_intent' : 'photo_arrangements_compact'), strict:true, schema}}
   }
   const body = JSON.stringify(payload)
   const {messages, ...configuration} = payload
@@ -48,7 +51,7 @@ async function fetchReply(config, phase, prompt, schema, content, job, changed, 
     requestBytes:new Blob([body]).size, timeoutMs:240000, stream:false, thinking:false, outcome:'pending', ...extra
   }
   job.calls.push(call)
-  const save = async () => { await put('runs', job.id, job); changed(job) }
+  const save = async () => { await persist(job); changed(job) }
   call.requestAt = now()
   await save()
   const begin = performance.now()
@@ -60,7 +63,7 @@ async function fetchReply(config, phase, prompt, schema, content, job, changed, 
   let lastPreview = 0
   const saveProgress = () => {
     const snapshot = structuredClone(job)
-    checkpoint = checkpoint.then(() => put('runs', job.id, snapshot)).catch(() => {})
+    checkpoint = checkpoint.then(() => persist(snapshot)).catch(() => {})
     changed(job)
   }
   try {
@@ -175,7 +178,7 @@ function compactSchema(scoreSchema, count) {
   return schema
 }
 
-export async function generate(job, config, changed) {
+export async function generate(job, config, changed, {guided = false, repair = true, persist = saveRun} = {}) {
   const specs = await loadSpecs()
   job.attempt++
   job.error = undefined
@@ -184,20 +187,28 @@ export async function generate(job, config, changed) {
   job.endpoint = config.endpoint
   const stage = async phase => {
     job.phase = phase
-    await put('runs', job.id, job)
+    await persist(job)
     changed(job)
   }
-  if (!job.intent) {
+  if (!(guided ? job.directionPlan : job.intent)) {
     await stage('intent')
     const image = {type:'image_url', image_url:{url:await imageData(job.photo)}}
     if (/^qwen(?:3\.[5-8]|3-vl)/.test(config.model)) image.max_pixels = 960 * 960
-    const {result, call} = await fetchReply(config, 'intent', specs.intentPrompt, specs.intentSchema,
-      [image, {type:'text', text:'请把这张照片转换成音乐意图 JSON。'}], job, changed,
-      {imageBytes:job.photo.size, imageMaxPixels:image.max_pixels})
+    const {result, call} = await fetchReply(config, 'intent',
+      guided ? directionPrompt : specs.intentPrompt, guided ? directionPlanSchema(job.count) : specs.intentSchema,
+      [image, {type:'text', text:guided ? '请为这张照片给出 ' + job.count + ' 个有证据的音乐方向。'
+        : '请把这张照片转换成音乐意图 JSON。'}], job, changed,
+      {imageBytes:job.photo.size, imageMaxPixels:image.max_pixels},
+      {schemaName:guided ? 'photo_direction_plan' : undefined, persist})
     const validationStarted = performance.now()
     try {
-      validateIntent(result)
-      job.intent = result
+      if (guided) {
+        validatePlan(result, job.count)
+        job.directionPlan = result
+      } else {
+        validateIntent(result)
+        job.intent = result
+      }
       call.outcome = 'accepted'
     } catch (error) {
       call.outcome = 'rejected'
@@ -206,7 +217,7 @@ export async function generate(job, config, changed) {
       throw error
     } finally {
       call.validationMs = duration(validationStarted)
-      await put('runs', job.id, job)
+      await persist(job)
     }
   }
 
@@ -218,18 +229,20 @@ export async function generate(job, config, changed) {
       percussion:catalog.timbres.filter(timbre => timbre.kind === 'percussion')
         .map(({id, name, drumMidiRanges}) => [id, name, drumMidiRanges])
     }
-    const prompt = specs.scorePrompt +
+    const prompt = (guided ? guidedScorePrompt(specs.scorePrompt) : specs.scorePrompt) +
       '\n本次 API 使用紧凑事件格式。events 中的每个音符都是四个整数的数组 [startTick, durationTicks, midi, velocity]，按此顺序输出。' +
       (job.previousDirections?.length
         ? '\n这是同一张照片的追加轮次。previousDirections 列出近期方案和音色。贴合原音乐意图，探索新的配器组合、织体和节奏，避免重复这些搭配。'
         : '')
-    for (let pass = 0; pass < 2 && !job.score; pass++) {
-      const partial = job.partial
+    const passes = repair && !guided ? 2 : 1
+    for (let pass = 0; pass < passes && !job.score; pass++) {
+      const partial = passes === 2 ? job.partial : undefined
       const repair = partial?.issues ?? []
       const kept = [...Array(job.count).keys()].filter(index => !repair.some(issue => issue.index === index))
       const replacing = repair.length > 0 && repair.length < job.count
       const count = replacing ? repair.length : job.count
-      const context = {photoIntent:job.intent, timbreCatalog, candidateCount:count}
+      const context = {...(guided ? {directionPlan:job.directionPlan} : {photoIntent:job.intent}),
+        timbreCatalog, candidateCount:count}
       if (job.previousDirections?.length) context.previousDirections = job.previousDirections
       if (replacing) {
         context.repairIssues = repair.map(({index, message}) => ({
@@ -238,11 +251,16 @@ export async function generate(job, config, changed) {
         context.retainedDirections = kept.map(index => partial.score.candidates[index].direction)
       }
       await stage(replacing ? 'repair' : 'arrange')
+      const schema = compactSchema(specs.scoreSchema, count)
+      const ids = job.directionPlan?.directions.map(direction => direction.id)
+      if (guided) attachDirectionIds(schema, ids)
       const {result, call} = await fetchReply(config, replacing ? 'repair' : 'arrange',
-        prompt, compactSchema(specs.scoreSchema, count), JSON.stringify(context), job, changed,
-        {requestedCandidates:count, repairPositions:replacing ? repair.map(({index}) => index + 1) : []})
+        prompt, schema, JSON.stringify(context), job, changed,
+        {requestedCandidates:count, repairPositions:replacing ? repair.map(({index}) => index + 1) : []},
+        {schemaName:guided ? 'photo_direction_arrangements' : undefined, persist})
       const validationStarted = performance.now()
       try {
+        const directionIds = guided ? splitDirectionIds(result, ids) : undefined
         call.trimmedNotes = normalizeModelScore(result, count)
         if (result.catalogVersion !== catalog.catalogVersion) throw new Error('千问返回的音色目录版本不匹配。')
         const full = replacing ? structuredClone(partial.score) : result
@@ -253,10 +271,11 @@ export async function generate(job, config, changed) {
           call.outcome = 'rejected'
           call.errorCode = 'validation_rejected'
           call.validationIssues = issues
-          if (pass === 1 || issues.length === job.count)
+          if (pass === passes - 1 || issues.length === job.count)
             throw new Error(issues.map(({index, message}) => '第 ' + (index + 1) + ' 套 · ' + message).join('\n'))
         } else {
           job.score = full
+          if (guided) job.candidateDirectionIds = directionIds
           job.listening = await makeListening(job.id, full)
           job.partial = undefined
           call.outcome = 'accepted'
@@ -268,7 +287,7 @@ export async function generate(job, config, changed) {
         throw error
       } finally {
         call.validationMs = duration(validationStarted)
-        await put('runs', job.id, job)
+        await persist(job)
       }
     }
   }

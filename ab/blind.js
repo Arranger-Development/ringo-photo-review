@@ -1,0 +1,365 @@
+import {dimensions} from '../library.js'
+import {endpointFrom, generate} from '../qwen.js?v=7'
+import {hash, id, now, renderVersion, validatePhoto} from '../score.js'
+import {getAudio, renderJob} from '../renderer.js?v=5'
+import {get, put} from '../storage.js?v=2'
+import {redactText} from '../diagnostics.js?v=2'
+
+const element = name => document.getElementById(name)
+const libraryKey = 'photo-blind-library-v1'
+const legacyKey = 'local-snow-blind-ab-v1'
+const runKey = id => 'ab-run:' + id
+const pairKey = id => 'ab-pair:' + id
+const labels = ['A','B']
+const objectURLs = new Set()
+let pair
+let jobs = []
+let library
+let saving = false
+let busy = true
+let photoURL
+const photoInput = element('photo')
+const history = element('history')
+const runButton = element('run')
+
+function node(tag, text, props = {}) {
+  const result = Object.assign(document.createElement(tag), props)
+  if (text !== undefined) result.textContent = text
+  return result
+}
+
+function status(id, text, error = false) {
+  const output = element(id)
+  output.textContent = text
+  output.classList.toggle('error', error)
+}
+
+function labelFor(text, control) {
+  const label = node('label', text)
+  label.append(control)
+  return label
+}
+
+function getConfiguration() {
+  const key = element('key').value.trim()
+  const model = element('model').value.trim()
+  if (!/^[!-~]{1,1024}$/.test(key)) throw new Error('请填入百炼 API Key。')
+  if (!/^[a-zA-Z0-9._-]{1,100}$/.test(model)) throw new Error('模型 ID 格式无效。')
+  return {key, model, endpoint:endpointFrom(element('endpoint').value)}
+}
+
+function showPhoto(photo, name) {
+  if (photoURL) URL.revokeObjectURL(photoURL)
+  photoURL = photo ? URL.createObjectURL(photo) : undefined
+  const image = element('source-photo')
+  image.hidden = !photoURL
+  if (photoURL) image.src = photoURL
+  else image.removeAttribute('src')
+  image.alt = name ?? ''
+}
+
+function refreshHistory() {
+  const rows = library.pairs.map(({id,name,createdAt}) => node('option',
+    new Date(createdAt).toLocaleString() + ' · ' + name,{value:id, selected:id === pair?.id}))
+  history.replaceChildren(...rows)
+  element('history-field').hidden = !rows.length
+}
+
+function pendingRecord() {
+  return jobs.some(job => job.phase !== 'ready')
+}
+
+function updateControls() {
+  const picked = Boolean(photoInput.files[0])
+  const canResume = !picked && pendingRecord()
+  photoInput.disabled = history.disabled = busy
+  element('count').disabled = busy || canResume
+  runButton.disabled = busy || (!picked && !canResume)
+  runButton.textContent = canResume && allHaveScores() ? '重新合成未完成的组'
+    : canResume ? '继续未完成的组' : '生成两组盲听'
+  element('key').required = picked || (canResume && !allHaveScores())
+}
+
+function hideRatings() {
+  for (const url of objectURLs) URL.revokeObjectURL(url)
+  objectURLs.clear()
+  element('ratings').hidden = element('answer').hidden = true
+  element('groups').replaceChildren()
+  element('empty').hidden = false
+}
+
+async function persistRun({photo, ...record}) {
+  await put('settings',runKey(record.id),record)
+}
+
+async function savePair(group, records) {
+  await Promise.all(records.map(persistRun))
+  await put('settings',pairKey(group.id),group)
+  const {id,name,createdAt} = group
+  const update = async () => {
+    const saved = await get('settings',libraryKey) ?? {pairs:[]}
+    library = {selected:id, pairs:[{id,name,createdAt},...saved.pairs.filter(item => item.id !== id)]}
+    await put('settings',libraryKey,library)
+  }
+  if (navigator.locks) await navigator.locks.request(libraryKey,update)
+  else await update()
+  jobs = records
+  pair = group
+  refreshHistory()
+}
+
+async function newPair(photo, configuration) {
+  await validatePhoto(photo)
+  const first = crypto.getRandomValues(new Uint8Array(1))[0] % 2 === 1
+  const count = Number(element('count').value)
+  const name = photo.name.slice(0,255)
+  const createdAt = now()
+  const base = {photo, mimeType:photo.type, photoSha256:await hash(photo), count,
+    renderVersion, phase:'queued', attempt:0, calls:[], events:[], createdAt}
+  const records = [first,!first].map(guided => ({...structuredClone(base), id:id(), guided}))
+  await savePair({id:id(), ids:records.map(job => job.id), count, photo, name, createdAt,
+    model:configuration.model, endpoint:configuration.endpoint}, records)
+  photoInput.value = ''
+  showPhoto(photo,name)
+}
+
+function progress() {
+  const complete = jobs.filter(job => job.phase === 'ready').length
+  const rendering = jobs.filter(job => job.phase === 'rendering').length
+  const responses = jobs.reduce((sum, job) => sum + job.calls.filter(call => call.outcome === 'accepted').length,0)
+  status('progress', '已完成 ' + complete + ' / 2 组 · 已通过 ' + responses + ' / 4 次模型回包' +
+    (rendering ? ' · 正在合成试听' : ''))
+}
+
+async function runGroup(job, configuration) {
+  if (job.phase === 'ready' && await getAudio(job)) return
+  try {
+    if (!job.score) await generate(job, configuration, progress, {guided:job.guided, repair:false, persist:persistRun})
+    job.phase = 'rendering'
+    await persistRun(job)
+    progress()
+    job.renderAttempt = (job.renderAttempt ?? 0) + 1
+    await renderJob(job, progress, pair.id)
+    job.phase = 'ready'
+    job.error = undefined
+  } catch (error) {
+    job.phase = 'failed'
+    job.error = redactText(error.message, configuration?.key)
+  }
+  await persistRun(job)
+  progress()
+}
+
+function candidateCard(job, track, letter, previous, controls) {
+  const key = track.id
+  const url = URL.createObjectURL(track.audio)
+  objectURLs.add(url)
+  const audio = node('audio',undefined,{src:url,controls:true,preload:'none'})
+  audio.setAttribute('aria-label','试听 ' + letter)
+  audio.addEventListener('play', () => {
+    for (const other of document.querySelectorAll('audio')) if (other !== audio) other.pause()
+  })
+  const card = node('fieldset',undefined,{className:'player'})
+  const scores = Object.entries(dimensions).map(([field,text]) => {
+    const select = node('select')
+    select.append(node('option','—',{value:''}))
+    for (let i=1;i<=5;i++) select.append(node('option',String(i)))
+    select.value = previous?.scores[field] ?? ''
+    return {field,text,select}
+  })
+  const reason = node('textarea',undefined,{rows:2,maxLength:500,
+    placeholder:'例：00:04 主旋律被连续两次反拍盖住',
+    value:previous?.lowScoreReason ?? ''})
+  const reasonLabel = labelFor('低分原因（可选）',reason)
+  const setReasonVisibility = () => {
+    reasonLabel.hidden = !reason.value && !scores.some(({select}) => select.value && Number(select.value) <= 2)
+  }
+  const scoreRow = node('div',undefined,{className:'dimensions'})
+  for (const {text,select} of scores) {
+    select.addEventListener('change',setReasonVisibility)
+    scoreRow.append(labelFor(text, select))
+  }
+  setReasonVisibility()
+  const usable = node('input',undefined,{type:'checkbox',checked:previous?.usable ?? false})
+  const usableLabel = labelFor('愿意留下这套',usable)
+  usableLabel.className = 'check'
+  card.append(node('legend',letter),audio,scoreRow,reasonLabel,usableLabel)
+  controls.push({jobId:job.id, candidateId:key, label:letter, scores, reason, usable})
+  return card
+}
+
+let ratingControls = []
+function showAnswer() {
+  const section = element('answer')
+  section.replaceChildren(node('h2','版本与音乐方向'))
+  for (const [index,job] of jobs.entries()) {
+    const group = node('section',undefined,{className:'stack answer-group'})
+    const heading = labels[index] + ' 组 · ' + (job.guided ? '新版 · 按画面证据生成方向' : '现版 · 共用一个音乐意图')
+    group.append(node('h3',heading))
+    if (!job.guided) group.append(node('p',job.intent.summary))
+    const names = new Map(job.directionPlan?.directions.map(item => [item.id,item]))
+    const cues = new Map(job.directionPlan?.observations.map(item => [item.id,item.detail]))
+    const list = node('ol')
+    for (const candidate of job.listening) {
+      const arrangement = job.score.candidates[candidate.arrangementIndex]
+      const direction = names.get(job.candidateDirectionIds?.[candidate.arrangementIndex])
+      const item = node('li',undefined,{className:'stack'})
+      item.append(node('strong',labels[index] + candidate.label + ' · ' + (direction?.name ?? arrangement.title)))
+      if (direction) item.append(node('p',direction.evidenceIds.map(cue => cues.get(cue)).join('／'),{className:'muted'}))
+      list.append(item)
+    }
+    group.append(list)
+    const timings = job.calls.filter(call => call.outcome === 'accepted').map(call => (call.upstreamMs / 1000).toFixed(1))
+    group.append(node('p','模型回包 ' + timings.join(' 秒、') + ' 秒',{className:'muted'}))
+    section.append(group)
+  }
+  section.hidden = false
+  element('reveal').disabled = true
+}
+
+async function showReady() {
+  const saved = await get('settings', 'ab-ratings:' + pair.id)
+  const byId = new Map(saved?.ratings.map(item => [item.candidateId,item]))
+  const audio = await Promise.all(jobs.map(getAudio))
+  if (audio.some(group => !group)) throw new Error('试听缓存缺失，请先重新生成音频。')
+  for (const url of objectURLs) URL.revokeObjectURL(url)
+  objectURLs.clear()
+  ratingControls = []
+  const groups = jobs.map((job,index) => {
+    const block = node('section',undefined,{className:'stack',id:'group-' + labels[index]})
+    block.append(node('h2',labels[index]+' 组'))
+    for (const candidate of job.listening) {
+      const track = audio[index].find(item => item.id === candidate.id)
+      block.append(candidateCard(job,track,labels[index]+candidate.label,byId.get(track.id),ratingControls))
+    }
+    return block
+  })
+  element('groups').replaceChildren(...groups)
+  element('preference').value = saved?.preferredGroup ?? ''
+  element('answer').hidden = true
+  element('reveal').disabled = false
+  element('ratings').hidden = false
+  element('empty').hidden = true
+  status('rating-status',saved ? '已保存的评分已恢复。' : '')
+  status('progress','两组已就绪，可以开始盲听。')
+}
+
+element('reveal').addEventListener('click',showAnswer)
+element('ratings').addEventListener('submit', async event => {
+  event.preventDefault()
+  if (saving) return
+  saving = true
+  try {
+    const secret = element('key').value.trim()
+    const ratings = ratingControls.map(({jobId,candidateId,label,scores,reason,usable}) => ({
+      jobId,candidateId,label, scores:Object.fromEntries(scores.filter(({select}) => select.value)
+        .map(({field,select}) => [field,Number(select.value)])),
+      lowScoreReason:redactText(reason.value.trim(),secret),usable:usable.checked
+    }))
+    await put('settings','ab-ratings:' + pair.id,{pairId:pair.id,ratedAt:now(),ratings,
+      preferredGroup:element('preference').value})
+    status('rating-status','评分已保存在这个浏览器。')
+  } catch (error) {
+    status('rating-status',error.message,true)
+  } finally { saving = false }
+})
+
+const allHaveScores = () => jobs.length === 2 && jobs.every(job => job.score)
+
+async function finishGroups(configuration) {
+  const work = async () => {
+    for (const job of jobs) {
+      const latest = await get('settings',runKey(job.id))
+      if (latest) Object.assign(job,latest)
+    }
+    const settled = await Promise.allSettled(jobs.map(job => runGroup(job,configuration)))
+    const storageError = settled.find(item => item.status === 'rejected')
+    if (storageError) throw storageError.reason
+    if (!pendingRecord()) return showReady()
+    const errors = jobs.filter(job => job.error).map(job => job.error)
+    status('progress', '还有 ' + errors.length + ' 组未完成。' + errors.join('；'), true)
+  }
+  if (navigator.locks) await navigator.locks.request('ringo-ab-' + pair.id,work)
+  else await work()
+}
+
+async function act(work) {
+  if (busy) return
+  busy = true
+  updateControls()
+  try { await work() }
+  catch (error) { status('progress',redactText(error.message,element('key').value.trim()),true) }
+  finally { busy = false; updateControls() }
+}
+
+photoInput.addEventListener('change', () => {
+  const photo = photoInput.files[0]
+  if (!photo) return
+  hideRatings()
+  showPhoto(photo,photo.name)
+  if (pair) history.value = ''
+  status('progress','已选择照片，可以生成两组盲听。')
+  updateControls()
+})
+
+element('generate-ab').addEventListener('submit',event => {
+  event.preventDefault()
+  void act(async () => {
+    const photo = photoInput.files[0]
+    const supplied = photo || !allHaveScores() ? getConfiguration() : undefined
+    if (photo) await newPair(photo,supplied)
+    else if (supplied && (supplied.model !== pair.model || supplied.endpoint !== pair.endpoint))
+      throw new Error('请用这场对照原先的模型和接入地址继续。')
+    await finishGroups(supplied)
+  })
+})
+
+async function openPair(id) {
+  const group = await get('settings',pairKey(id))
+  if (!group) throw new Error('本地盲听记录缺失。')
+  const records = await Promise.all(group.ids.map(id => get('settings',runKey(id))))
+  if (records.some(job => !job)) throw new Error('本地编配记录缺失。')
+  pair = group
+  jobs = records.map(record => ({...record, photo:group.photo}))
+  photoInput.value = ''
+  showPhoto(group.photo,group.name)
+  hideRatings()
+  refreshHistory()
+  element('count').value = pair.count
+  element('model').value = pair.model
+  element('endpoint').value = pair.endpoint
+  for (const job of jobs) {
+    if (job.phase === 'ready' && !await getAudio(job)) job.phase = 'rendering'
+  }
+  if (!pendingRecord()) return showReady()
+  if (allHaveScores()) {
+    status('progress','已找回两组编配，正在补合成试听…')
+    return finishGroups()
+  }
+  status('progress','已找回上次进度。填写 Key 后可继续。')
+}
+
+history.addEventListener('change',() => void act(async () => {
+  const selected = history.value
+  await openPair(selected)
+  const saved = await get('settings',libraryKey)
+  await put('settings',libraryKey,{...saved,selected})
+}))
+
+async function restore() {
+  library = await get('settings',libraryKey)
+  if (!library) {
+    const old = await get('settings',legacyKey)
+    if (old) {
+      const records = await Promise.all(old.ids.map(id => get('runs',id)))
+      if (records.every(Boolean)) await savePair({
+        ...old, photo:records[0].photo, name:'雪地图', createdAt:records[0].createdAt
+      }, records)
+    }
+    library ??= {pairs:[]}
+  }
+  if (library.selected) await openPair(library.selected)
+  else status('progress','请选择一张 JPEG 或 PNG 照片。')
+}
+restore().catch(error => status('progress',error.message,true))
+  .finally(() => {busy = false; updateControls()})
