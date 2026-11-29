@@ -1,11 +1,12 @@
 import {dimensions} from '../library.js'
 import {endpointFrom, generate} from '../qwen.js?v=7'
 import {hash, id, now, renderVersion, validatePhoto} from '../score.js'
-import {getAudio, renderJob} from '../renderer.js?v=6'
+import {getAudio, renderJob} from '../renderer.js?v=7'
 import {get, put} from '../storage.js?v=2'
 import {redactText} from '../diagnostics.js?v=2'
-import {audioProfile,downloadBlindRecords,importBlindSamples,legacyRatingKey,libraryKey,
-  loadSamples,maxGainDb,pairKey,ratingKey,runKey,summarize} from './results.js?v=1'
+import {audioProfile,downloadBlindRecords,legacyRatingKey,libraryKey,
+  loadSamples,maxGainDb,pairKey,ratingKey,runKey,summarize} from './results.js?v=2'
+import {downloadBlindFeedback,downloadListeningPack,importListeningPack,importReviewFeedback} from './review-packs.js?v=1'
 
 const element = name => document.getElementById(name)
 const legacyKey = 'local-snow-blind-ab-v1'
@@ -24,6 +25,9 @@ const runButton = element('run')
 const resultsPanel = element('results-panel')
 const downloadRecords = element('download-records')
 const importResults = element('import-ab-results')
+const shareListening = element('share-listening')
+const importListening = element('import-listening')
+const downloadFeedback = element('download-feedback')
 let hasSamples = false
 let resultBusy = false
 
@@ -64,8 +68,8 @@ function showPhoto(photo, name) {
 }
 
 function refreshHistory() {
-  const rows = library.pairs.map(({id,name,createdAt}) => node('option',
-    new Date(createdAt).toLocaleString() + ' · ' + name,{value:id, selected:id === pair?.id}))
+  const rows = library.pairs.map(({id,name,createdAt,reviewOnly}) => node('option',
+    new Date(createdAt).toLocaleString() + ' · ' + name + (reviewOnly ? ' · 待听评包' : ''),{value:id, selected:id === pair?.id}))
   history.replaceChildren(...rows)
   element('history-field').hidden = !rows.length
 }
@@ -77,7 +81,7 @@ function pendingRecord() {
 function updateControls() {
   const picked = Boolean(photoInput.files[0])
   const canResume = !picked && pendingRecord()
-  photoInput.disabled = history.disabled = busy || resultBusy
+  photoInput.disabled = history.disabled = importListening.disabled = busy || resultBusy || saving
   updateResultControls()
   element('count').disabled = busy || canResume
   runButton.disabled = busy || resultBusy || (!picked && !canResume)
@@ -98,17 +102,22 @@ async function persistRun({photo, ...record}) {
   await put('settings',runKey(record.id),record)
 }
 
-async function savePair(group, records) {
-  await Promise.all(records.map(persistRun))
-  await put('settings',pairKey(group.id),group)
-  const {id,name,createdAt} = group
+async function registerRecords(entries,selected) {
+  const ids = new Set(entries.map(item => item.id))
   const update = async () => {
     const saved = await get('settings',libraryKey) ?? {pairs:[]}
-    library = {selected:id, pairs:[{id,name,createdAt},...saved.pairs.filter(item => item.id !== id)]}
+    library = {selected,pairs:[...entries,...saved.pairs.filter(item => !ids.has(item.id))]}
     await put('settings',libraryKey,library)
   }
   if (navigator.locks) await navigator.locks.request(libraryKey,update)
   else await update()
+}
+
+async function savePair(group, records) {
+  await Promise.all(records.map(persistRun))
+  await put('settings',pairKey(group.id),group)
+  const {id,name,createdAt} = group
+  await registerRecords([{id,name,createdAt}],id)
   jobs = records
   pair = group
   refreshHistory()
@@ -199,6 +208,7 @@ function candidateCard(job, track, letter, previous, controls) {
 
 let ratingControls = []
 function showAnswer() {
+  if (pair.reviewOnly) return
   const section = element('answer')
   section.replaceChildren(node('h2','版本与音乐方向'))
   for (const [index,job] of jobs.entries()) {
@@ -232,7 +242,8 @@ async function showReady() {
   ])
   const byId = new Map(saved?.ratings.map(item => [item.candidateId,item]))
   const audio = await Promise.all(jobs.map(getBlindAudio))
-  if (audio.some(group => !group)) throw new Error('试听缓存缺失，请先重新生成音频。')
+  if (audio.some(group => !group)) throw new Error(pair.reviewOnly
+    ? '试听缓存缺失，请重新导入原来的试听 ZIP。' : '试听缓存缺失，请先重新生成音频。')
   for (const url of objectURLs) URL.revokeObjectURL(url)
   objectURLs.clear()
   ratingControls = []
@@ -248,12 +259,15 @@ async function showReady() {
   element('groups').replaceChildren(...groups)
   element('preference').value = saved?.preferredGroup ?? ''
   element('answer').hidden = true
+  element('reveal').hidden = pair.reviewOnly ?? false
   element('reveal').disabled = false
+  downloadFeedback.hidden = !pair.reviewOnly
   element('ratings').hidden = false
   element('empty').hidden = true
   status('rating-status',saved ? '已保存的评分已恢复。'
     : previous ? '旧音频的评分已保留。听完当前合成后，可再保存一份评分。' : '')
-  status('progress','两组已就绪 · 响度补偿上限 +' + maxGainDb + ' dB。')
+  status('progress',pair.reviewOnly ? '已载入原 A/B 音频，可以直接盲听。'
+    : '两组已就绪 · 响度补偿上限 +' + maxGainDb + ' dB。')
 }
 
 element('reveal').addEventListener('click',showAnswer)
@@ -271,7 +285,8 @@ element('ratings').addEventListener('submit', async event => {
     }))
     await put('settings',ratingKey(pair.id),{pairId:pair.id,ratedAt:now(),audioProfile,ratings,
       preferredGroup:element('preference').value})
-    status('rating-status','评分已保存在这个浏览器。')
+    status('rating-status',pair.reviewOnly ? '已保存。听完这批记录后可下载评分 ZIP 回传。'
+      : '评分已保存在这个浏览器。')
     if (resultsPanel.open) void refreshResults()
   } catch (error) {
     status('rating-status',error.message,true)
@@ -343,6 +358,7 @@ async function openPair(id) {
   hideRatings()
   refreshHistory()
   element('count').value = pair.count
+  if (pair.reviewOnly) return showReady()
   element('model').value = pair.model
   element('endpoint').value = pair.endpoint
   for (const job of jobs) {
@@ -364,8 +380,10 @@ history.addEventListener('change',() => void act(async () => {
 }))
 
 function updateResultControls() {
-  downloadRecords.disabled = busy || resultBusy || saving || (!library?.pairs.length && !hasSamples)
+  downloadRecords.disabled = busy || resultBusy || saving || (!library?.pairs.some(item => !item.reviewOnly) && !hasSamples)
   importResults.disabled = busy || resultBusy || saving
+  shareListening.disabled = busy || resultBusy || saving || !library?.pairs.some(item => !item.reviewOnly)
+  downloadFeedback.disabled = busy || resultBusy || saving
 }
 
 const printable = value => value === null ? '—' : value.toFixed(2)
@@ -429,11 +447,42 @@ importResults.addEventListener('change',() => {
   if (!file) return
   void resultAction(async () => {
     status('results-status','正在读取其他评审的盲听 ZIP…')
-    const result = await importBlindSamples(file)
+    const result = await importReviewFeedback(file)
     await refreshResults()
-    status('results-status','读取 ' + result.read + ' 条评分。汇总共 ' + element('sample-count').textContent + '。')
+    status('results-status','读取 ' + result.read + ' 条评分。汇总共 ' + element('sample-count').textContent + '。' +
+      (result.unmatched ? ' 另有 ' + result.unmatched + ' 条没有找到原始对照。' : ''))
   })
 })
+
+shareListening.addEventListener('click',() => void resultAction(async () => {
+  status('results-status','正在打包原 A/B 音频…')
+  const result = await downloadListeningPack(library.pairs)
+  status('results-status','已下载 '+result.count+' 条对照的试听 ZIP。' +
+    (result.skipped ? ' 另有 '+result.skipped+' 条音频未齐全。' : ''))
+}))
+
+importListening.addEventListener('change',() => {
+  const file = importListening.files[0]
+  importListening.value = ''
+  if (!file) return
+  void act(async () => {
+    status('listening-import-status','正在导入原 A/B 音频…')
+    try {
+      const {records,skipped} = await importListeningPack(file)
+      await registerRecords(records,records[0].id)
+      await openPair(records[0].id)
+      status('listening-import-status','已导入 '+records.length+' 条对照。' +
+        (skipped ? ' 跳过 '+skipped+' 条音频未齐全的记录。' : ''))
+    } catch (error) { status('listening-import-status',error.message,true) }
+  })
+})
+
+downloadFeedback.addEventListener('click',() => void resultAction(async () => {
+  try {
+    const count = await downloadBlindFeedback(pair)
+    status('rating-status','已下载 '+count+' 条已保存评分，可发回组织者。')
+  } catch (error) { status('rating-status',error.message,true) }
+}))
 
 async function restore() {
   library = await get('settings',libraryKey)

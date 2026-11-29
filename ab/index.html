@@ -37,12 +37,14 @@
         <p class="muted">每组一次读图、一次编配，使用同一张照片和同一个模型。</p>
         <p id="progress" class="status" role="status">正在读取本地记录…</p>
       </form>
+      <label>导入盲听试听 ZIP<input id="import-listening" type="file" accept=".zip,application/zip" disabled></label>
+      <p class="status" id="listening-import-status" role="status"></p>
       <label id="history-field" hidden>盲听记录<select id="history"></select></label>
     </aside>
     <section class="panel card stack" aria-label="盲听与评分">
       <div id="empty" class="empty">
         <h2>两组完成后即可盲听</h2>
-        <p>两个版本会随机放在 A 组和 B 组。听完可以保存评分，再揭晓版本。</p>
+        <p>上传照片生成两组，或导入别人发来的盲听试听 ZIP。</p>
       </div>
       <form id="ratings" hidden>
         <div id="groups" class="comparison-groups"></div>
@@ -52,6 +54,7 @@
         <div class="deck-actions">
           <button type="submit" class="primary">保存评分</button>
           <button type="button" id="reveal">揭晓版本</button>
+          <button type="button" id="download-feedback" hidden>下载评分 ZIP</button>
         </div>
         <p id="rating-status" class="status" role="status"></p>
       </form>
@@ -70,13 +73,14 @@
       </table></div>
       <p id="tie-count" class="muted"></p>
       <div class="deck-actions">
+        <button type="button" id="share-listening" disabled>下载给评审的试听 ZIP</button>
         <button type="button" id="download-records" disabled>下载盲听记录 ZIP</button>
-        <label>合并其他人的盲听 ZIP<input id="import-ab-results" type="file" accept=".zip,application/zip" disabled></label>
+        <label>合并评审的评分 ZIP<input id="import-ab-results" type="file" accept=".zip,application/zip" disabled></label>
       </div>
       <p class="status" id="results-status" role="status"></p>
     </div>
   </details>
 </main>
-<script type="module" src="blind.js?v=5"></script>
+<script type="module" src="blind.js?v=6"></script>
 </body>
 </html>

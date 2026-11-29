@@ -1,7 +1,7 @@
 import {dimensions} from '../library.js'
 import {archive,saveFile} from '../packages.js?v=6'
 import {sanitize} from '../diagnostics.js?v=2'
-import {renderJob,getAudio} from '../renderer.js?v=6'
+import {renderJob,getAudio} from '../renderer.js?v=7'
 import {get,put} from '../storage.js?v=2'
 import {hashPattern,id,now,photoIdPattern} from '../score.js'
 import {openZip} from '../zip.js'
@@ -15,7 +15,7 @@ export const ratingKey = id => legacyRatingKey(id) + '/' + audioProfile
 export const legacyRatingKey = id => 'ab-ratings:' + id
 const mergedKey = 'ab-merged-samples:' + audioProfile
 const reviewerKey = 'ab-reviewer-id'
-const format = 'ringo-blind-results'
+export const resultsFormat = 'ringo-blind-results'
 const versions = ['current','guided']
 const keys = Object.keys(dimensions)
 const groupOf = job => job.guided ? 'guided' : 'current'
@@ -26,7 +26,7 @@ const mean = values => values.length ? values.reduce((a,b) => a + b,0) / values.
 const json = data => new Blob([JSON.stringify(data,null,2) + '\n'],{type:'application/json'})
 const jsonl = records => new Blob(records.map(row => JSON.stringify(row) + '\n'),{type:'application/x-ndjson'})
 
-async function reviewer() {
+export async function reviewer() {
   const load = async () => {
     const known = await get('settings',reviewerKey)
     if (known) return known
@@ -37,7 +37,7 @@ async function reviewer() {
   return navigator.locks ? navigator.locks.request(reviewerKey,load) : load()
 }
 
-async function loadComparison(id) {
+export async function loadComparison(id) {
   const pair = await get('settings',pairKey(id))
   if (!pair) return
   const [jobs,rating,previousRating] = await Promise.all([
@@ -48,7 +48,7 @@ async function loadComparison(id) {
   return {pair,jobs,rating,previousRating}
 }
 
-function localSample({pair,jobs,rating},reviewerId) {
+export function localSample({pair,jobs,rating},reviewerId) {
   if (!rating || jobs.some(job => !job.score)) return
   const picked = ['A 组','B 组'].indexOf(rating.preferredGroup)
   const preferred = picked >= 0 ? groupOf(jobs[picked]) : rating.preferredGroup === '差不多' ? 'tie' : null
@@ -135,9 +135,12 @@ export async function importBlindSamples(file) {
   const zip = await openZip(file)
   if (!zip.has('review-samples.json')) throw new Error('请选择「新旧盲听」导出的盲听记录 ZIP。')
   const data = JSON.parse(await (await zip.read('review-samples.json',8 * 1024 * 1024)).text())
-  if (data?.format !== format || data.schemaVersion !== 1 || data.audioProfile !== audioProfile || !Array.isArray(data.samples))
+  if (data?.format !== resultsFormat || data.schemaVersion !== 1 || data.audioProfile !== audioProfile || !Array.isArray(data.samples))
     throw new Error('盲听记录的格式或合成版本不匹配。')
-  const incoming = data.samples.map(validatedSample)
+  return storeSamples(data.samples.map(validatedSample))
+}
+
+export async function storeSamples(incoming) {
   const save = async () => {
     const before = (await get('settings',mergedKey)) ?? []
     const merged = mergeSamples([...before,...incoming])
@@ -161,15 +164,15 @@ function sampleCsv(samples) {
 
 export async function downloadBlindRecords(pairIndex,status) {
   const samples = await loadSamples(pairIndex)
-  const metadata = {format,schemaVersion:1,audioProfile,maxGainDb,exportedAt:now()}
+  const metadata = {format:resultsFormat,schemaVersion:1,audioProfile,maxGainDb,exportedAt:now()}
   async function* entries() {
-    yield ['review-samples.json',json({...metadata,samples}),true]
+    yield ['review-samples.json',json({...metadata,samples:samples.map(({feedback,...row})=>row)}),true]
     yield ['summary.json',json({...metadata,...summarize(samples)}),true]
     yield ['comparison.csv',sampleCsv(samples),true]
     const comparisons = []
     for (const {id} of pairIndex) {
       const comparison = await loadComparison(id)
-      if (!comparison) continue
+      if (!comparison || comparison.pair.reviewOnly) continue
       const {pair,jobs,rating,previousRating} = comparison
       const directory = 'comparisons/' + id + '/'
       const photo = 'photo.' + (pair.photo.type === 'image/png' ? 'png' : 'jpg')
@@ -212,6 +215,9 @@ export async function downloadBlindRecords(pairIndex,status) {
         ...(rating ? [{...rating,audioProfile}] : [])
       ]
       if (ratings.length) yield [directory + 'ratings.jsonl',jsonl(ratings.map(row => sanitize(row))),true]
+      const feedback = samples.filter(row => row.pairId === id && row.feedback)
+        .map(({reviewerId,feedback}) => ({reviewerId,...feedback}))
+      if (feedback.length) yield [directory + 'received-ratings.jsonl',jsonl(feedback),true]
     }
     yield ['ringo.json',json({...metadata,comparisons}),true]
   }

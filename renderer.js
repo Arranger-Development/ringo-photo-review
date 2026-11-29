@@ -58,6 +58,7 @@ function cacheKey(job, maxGainDb) {
 }
 
 export const getAudio = (job, maxGainDb) => get('audio', cacheKey(job, maxGainDb))
+export const putAudio = (job, maxGainDb, audio) => put('audio', cacheKey(job, maxGainDb), audio)
 
 export function renderJob(job, update, packId, {maxGainDb} = {}) {
   const context = {photoId:job.id, ...(packId ? {packId} : {}), attempt:packId ? job.renderAttempt : job.attempt,
@@ -91,7 +92,7 @@ export function renderJob(job, update, packId, {maxGainDb} = {}) {
       }
       const audio = await renderInWorker(job, catalog, assets, update, operation, maxGainDb)
       for (const track of audio) track.audioSha256 = await hash(track.audio)
-      await put('audio', cacheKey(job,maxGainDb), audio)
+      await putAudio(job,maxGainDb,audio)
       await trace.finish('succeeded', {cacheHit:false, candidateCount:audio.length,
         candidates:audio.map(({id, audioSha256, render}) => ({candidateId:id, audioSha256, ...render}))})
       return audio
