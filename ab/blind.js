@@ -1,5 +1,5 @@
 import {dimensions} from '../library.js'
-import {endpointFrom, generate} from '../qwen.js?v=7'
+import {endpointFrom,generate,recoverTimbreAliases} from '../qwen.js?v=8'
 import {hash, id, now, renderVersion, validatePhoto} from '../score.js'
 import {getAudio, renderJob} from '../renderer.js?v=7'
 import {get, put} from '../storage.js?v=2'
@@ -138,12 +138,36 @@ async function newPair(photo, configuration) {
   showPhoto(photo,name)
 }
 
+function updateCallDetails() {
+  const statusList = element('group-progress')
+  statusList.hidden = !pair || pair.reviewOnly
+  if (statusList.hidden) return
+  statusList.replaceChildren(...jobs.map((job,index) => {
+    const call = job.calls.at(-1)
+    let stage = '待开始'
+    if (job.phase === 'ready') stage = '试听已就绪'
+    else if (job.phase === 'rendering') stage = '正在合成 MP3'
+    else if (job.phase === 'failed') stage = '待继续' + (job.error ? ' · ' + job.error : '')
+    else if (job.phase === 'intent' || job.phase === 'arrange') {
+      const phase = job.phase === 'intent' ? '读图' : '编配'
+      const activeCall = call?.phase === job.phase ? call : undefined
+      const began = activeCall?.fetchStartedAt ?? activeCall?.requestAt
+      const seconds = began ? Math.max(0,Math.floor((Date.now()-Date.parse(began))/1000)) : 0
+      stage = phase + ' · ' + (activeCall?.responseComplete ? '已收到回包，正在校验'
+        : activeCall?.headersAt ? '正在读取回包' : began ? '等待百炼响应' : '正在准备请求')
+      if (began && !activeCall.requestEndedAt) stage += ' ' + seconds + ' 秒'
+    }
+    return node('li',labels[index] + ' 组 · ' + stage)
+  }))
+}
+
 function progress() {
   const complete = jobs.filter(job => job.phase === 'ready').length
   const rendering = jobs.filter(job => job.phase === 'rendering').length
   const responses = jobs.reduce((sum, job) => sum + job.calls.filter(call => call.outcome === 'accepted').length,0)
   status('progress', '已完成 ' + complete + ' / 2 组 · 已通过 ' + responses + ' / 4 次模型回包' +
     (rendering ? ' · 正在合成试听' : ''))
+  updateCallDetails()
 }
 
 async function runGroup(job, configuration) {
@@ -268,6 +292,7 @@ async function showReady() {
     : previous ? '旧音频的评分已保留。听完当前合成后，可再保存一份评分。' : '')
   status('progress',pair.reviewOnly ? '已载入原 A/B 音频，可以直接盲听。'
     : '两组已就绪 · 响度补偿上限 +' + maxGainDb + ' dB。')
+  updateCallDetails()
 }
 
 element('reveal').addEventListener('click',showAnswer)
@@ -303,13 +328,22 @@ async function finishGroups(configuration) {
     for (const job of jobs) {
       const latest = await get('settings',runKey(job.id))
       if (latest) Object.assign(job,latest)
+      if (job.phase === 'failed') await recoverTimbreAliases(job,persistRun)
     }
-    const settled = await Promise.allSettled(jobs.map(job => runGroup(job,configuration)))
-    const storageError = settled.find(item => item.status === 'rejected')
-    if (storageError) throw storageError.reason
-    if (!pendingRecord()) return showReady()
-    const errors = jobs.filter(job => job.error).map(job => job.error)
-    status('progress', '还有 ' + errors.length + ' 组未完成。' + errors.join('；'), true)
+    const timer = setInterval(updateCallDetails,1000)
+    try {
+      const runnable = jobs.filter(job => configuration || job.score)
+      const settled = await Promise.allSettled(runnable.map(job => runGroup(job,configuration)))
+      const storageError = settled.find(item => item.status === 'rejected')
+      if (storageError) throw storageError.reason
+      if (!pendingRecord()) return showReady()
+      const unfinished = jobs.filter(job => job.phase !== 'ready')
+      const errors = unfinished.map(job => job.error).filter(Boolean)
+      status('progress', '还有 ' + unfinished.length + ' 组未完成。' + errors.join('；'), true)
+    } finally {
+      clearInterval(timer)
+      updateCallDetails()
+    }
   }
   if (navigator.locks) await navigator.locks.request('ringo-ab-' + pair.id,work)
   else await work()
@@ -329,6 +363,7 @@ photoInput.addEventListener('change', () => {
   if (!photo) return
   hideRatings()
   showPhoto(photo,photo.name)
+  element('group-progress').hidden = true
   if (pair) history.value = ''
   status('progress','已选择照片，可以生成两组盲听。')
   updateControls()
@@ -365,11 +400,12 @@ async function openPair(id) {
     if (job.phase === 'ready' && !await getBlindAudio(job)) job.phase = 'rendering'
   }
   if (!pendingRecord()) return showReady()
-  if (allHaveScores()) {
-    status('progress','已找回两组编配，正在补合成试听…')
+  if (allHaveScores() || jobs.some(job => job.phase === 'failed' && job.partial?.score)) {
+    status('progress','正在检查已保存的编配…')
     return finishGroups()
   }
   status('progress','已找回上次进度。填写 Key 后可继续。')
+  updateCallDetails()
 }
 
 history.addEventListener('change',() => void act(async () => {

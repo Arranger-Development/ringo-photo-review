@@ -36,6 +36,7 @@
         <button type="submit" id="run" class="primary" disabled>生成两组盲听</button>
         <p class="muted">每组一次读图、一次编配，使用同一张照片和同一个模型。</p>
         <p id="progress" class="status" role="status">正在读取本地记录…</p>
+        <ul id="group-progress" class="log muted" hidden></ul>
       </form>
       <label>导入盲听试听 ZIP<input id="import-listening" type="file" accept=".zip,application/zip" disabled></label>
       <p class="status" id="listening-import-status" role="status"></p>
@@ -81,6 +82,6 @@
     </div>
   </details>
 </main>
-<script type="module" src="blind.js?v=6"></script>
+<script type="module" src="blind.js?v=7"></script>
 </body>
 </html>

@@ -178,6 +178,54 @@ function compactSchema(scoreSchema, count) {
   return schema
 }
 
+function normalizeTimbreAliases(score, catalog) {
+  const corrections = []
+  for (const [index,candidate] of score.candidates.entries()) for (const track of candidate.tracks) {
+    const alias = track.timbreId
+    if (!alias.startsWith('gm-') || catalog.byId.has(alias)) continue
+    // Accept an exact English GM preset name only when it identifies one catalog entry.
+    const matches = catalog.timbres.filter(timbre => timbre.kind === 'pitched' && timbre.midiBank === 0 &&
+      timbre.id.startsWith('gm-') && timbre.name.split('/').some(name =>
+        'gm-' + name.trim().toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'') === alias))
+    if (matches.length !== 1) continue
+    track.timbreId = matches[0].id
+    corrections.push({candidateIndex:index,from:alias,to:track.timbreId})
+  }
+  return corrections
+}
+
+export async function recoverTimbreAliases(job, persist) {
+  if (job.score || !job.partial?.score) return false
+  const call = job.calls.findLast(call => call.outcome === 'rejected' && call.validationIssues?.length)
+  if (!call) return false
+  const {catalog} = await loadSpecs()
+  const score = structuredClone(job.partial.score)
+  const corrections = normalizeTimbreAliases(score,catalog)
+  if (!corrections.length || scoreIssues(score,catalog,job.count).length) return false
+  if (job.guided) {
+    let directionIds = job.partial.directionIds
+    if (!directionIds) {
+      try {
+        const raw = JSON.parse(JSON.parse(call.rawResponse).choices[0].message.content)
+        directionIds = splitDirectionIds(raw,job.directionPlan.directions.map(direction => direction.id))
+        normalizeModelScore(raw,job.count)
+        if (JSON.stringify(raw) !== JSON.stringify(job.partial.score)) return false
+      } catch { return false }
+    }
+    job.candidateDirectionIds = directionIds
+  }
+  job.score = score
+  job.listening = await makeListening(job.id,score)
+  job.partial = undefined
+  job.error = undefined
+  call.recoveredFrom = {outcome:call.outcome,errorCode:call.errorCode}
+  call.outcome = 'accepted'
+  call.localTimbreAliases = [...(call.localTimbreAliases ?? []),...corrections]
+  delete call.errorCode
+  await persist(job)
+  return true
+}
+
 export async function generate(job, config, changed, {guided = false, repair = true, persist = saveRun} = {}) {
   const specs = await loadSpecs()
   job.attempt++
@@ -230,7 +278,7 @@ export async function generate(job, config, changed, {guided = false, repair = t
         .map(({id, name, drumMidiRanges}) => [id, name, drumMidiRanges])
     }
     const prompt = (guided ? guidedScorePrompt(specs.scorePrompt) : specs.scorePrompt) +
-      '\n本次 API 使用紧凑事件格式。events 中的每个音符都是四个整数的数组 [startTick, durationTicks, midi, velocity]，按此顺序输出。' +
+      '\n本次 API 使用紧凑事件格式。events 中的每个音符都是四个整数的数组 [startTick, durationTicks, midi, velocity]，按此顺序输出。timbreId 必须逐字采用 timbreCatalog 中的 ID，例如目录存在 gm-73 时可用它，不要用乐器名称拼出 ID。' +
       (job.previousDirections?.length
         ? '\n这是同一张照片的追加轮次。previousDirections 列出近期方案和音色。贴合原音乐意图，探索新的配器组合、织体和节奏，避免重复这些搭配。'
         : '')
@@ -265,9 +313,11 @@ export async function generate(job, config, changed, {guided = false, repair = t
         if (result.catalogVersion !== catalog.catalogVersion) throw new Error('千问返回的音色目录版本不匹配。')
         const full = replacing ? structuredClone(partial.score) : result
         if (replacing) repair.forEach(({index}, position) => { full.candidates[index] = result.candidates[position] })
+        const corrections = normalizeTimbreAliases(full,catalog)
+        if (corrections.length) call.localTimbreAliases = corrections
         const issues = scoreIssues(full, catalog, job.count, replacing ? kept : [])
         if (issues.length) {
-          job.partial = {score:full, issues}
+          job.partial = {score:full, issues, directionIds}
           call.outcome = 'rejected'
           call.errorCode = 'validation_rejected'
           call.validationIssues = issues
