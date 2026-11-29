@@ -25,11 +25,11 @@ function renderResources(expectedHash) {
   return resources
 }
 
-function renderInWorker(job, catalog, resources, update, context) {
+function renderInWorker(job, catalog, resources, update, context, maxGainDb) {
   return new Promise((resolve, reject) => {
     // The native audio libraries keep memory between invocations. Each photo uses a
     // fresh Worker, sharing the immutable soundfont and compiled codec instead.
-    const worker = new Worker(new URL('./render-worker.js?v=4', import.meta.url))
+    const worker = new Worker(new URL('./render-worker.js?v=5', import.meta.url))
     const timeout = setTimeout(() => finish(new Error('音频合成超时，可以重试。')), 180000)
     function finish(error, results) {
       clearTimeout(timeout)
@@ -47,23 +47,28 @@ function renderInWorker(job, catalog, resources, update, context) {
       }
       finish(data.error ? new Error(data.error) : null, data.results)
     }
-    try { worker.postMessage({score:job.score, listening:job.listening, timbres:catalog.timbres, ...resources}) }
+    try { worker.postMessage({score:job.score, listening:job.listening, timbres:catalog.timbres, maxGainDb, ...resources}) }
     catch (error) { finish(error) }
   })
 }
 
-export const getAudio = job => get('audio', audioKey(job.id, job.listening))
+function cacheKey(job, maxGainDb) {
+  const key = audioKey(job.id, job.listening)
+  return maxGainDb === undefined ? key : key + '/gain-cap-v1-' + maxGainDb
+}
 
-export function renderJob(job, update, packId) {
+export const getAudio = (job, maxGainDb) => get('audio', cacheKey(job, maxGainDb))
+
+export function renderJob(job, update, packId, {maxGainDb} = {}) {
   const context = {photoId:job.id, ...(packId ? {packId} : {}), attempt:packId ? job.renderAttempt : job.attempt,
-    renderVersion:job.renderVersion}
+    renderVersion:job.renderVersion, maxGainDb}
   const queued = startTrace('render', 'queue', context)
   const operation = {...context, operationId:queued.operationId}
   const work = async () => {
     void queued.finish('succeeded')
     const trace = startTrace('render', 'render', context, queued.operationId)
     try {
-      const cached = await getAudio(job)
+      const cached = await getAudio(job,maxGainDb)
       if (cached) {
         await trace.finish('succeeded', {cacheHit:true, candidateCount:cached.length})
         return cached
@@ -84,9 +89,9 @@ export function renderJob(job, update, packId) {
         void engine.finish('failed', failure(error, 'engine_load_failed'))
         throw error
       }
-      const audio = await renderInWorker(job, catalog, assets, update, operation)
+      const audio = await renderInWorker(job, catalog, assets, update, operation, maxGainDb)
       for (const track of audio) track.audioSha256 = await hash(track.audio)
-      await put('audio', audioKey(job.id, job.listening), audio)
+      await put('audio', cacheKey(job,maxGainDb), audio)
       await trace.finish('succeeded', {cacheHit:false, candidateCount:audio.length,
         candidates:audio.map(({id, audioSha256, render}) => ({candidateId:id, audioSha256, ...render}))})
       return audio

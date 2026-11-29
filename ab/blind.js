@@ -1,16 +1,16 @@
 import {dimensions} from '../library.js'
 import {endpointFrom, generate} from '../qwen.js?v=7'
 import {hash, id, now, renderVersion, validatePhoto} from '../score.js'
-import {getAudio, renderJob} from '../renderer.js?v=5'
+import {getAudio, renderJob} from '../renderer.js?v=6'
 import {get, put} from '../storage.js?v=2'
 import {redactText} from '../diagnostics.js?v=2'
+import {audioProfile,downloadBlindRecords,importBlindSamples,legacyRatingKey,libraryKey,
+  loadSamples,maxGainDb,pairKey,ratingKey,runKey,summarize} from './results.js?v=1'
 
 const element = name => document.getElementById(name)
-const libraryKey = 'photo-blind-library-v1'
 const legacyKey = 'local-snow-blind-ab-v1'
-const runKey = id => 'ab-run:' + id
-const pairKey = id => 'ab-pair:' + id
 const labels = ['A','B']
+const getBlindAudio = job => getAudio(job,maxGainDb)
 const objectURLs = new Set()
 let pair
 let jobs = []
@@ -21,6 +21,11 @@ let photoURL
 const photoInput = element('photo')
 const history = element('history')
 const runButton = element('run')
+const resultsPanel = element('results-panel')
+const downloadRecords = element('download-records')
+const importResults = element('import-ab-results')
+let hasSamples = false
+let resultBusy = false
 
 function node(tag, text, props = {}) {
   const result = Object.assign(document.createElement(tag), props)
@@ -72,9 +77,10 @@ function pendingRecord() {
 function updateControls() {
   const picked = Boolean(photoInput.files[0])
   const canResume = !picked && pendingRecord()
-  photoInput.disabled = history.disabled = busy
+  photoInput.disabled = history.disabled = busy || resultBusy
+  updateResultControls()
   element('count').disabled = busy || canResume
-  runButton.disabled = busy || (!picked && !canResume)
+  runButton.disabled = busy || resultBusy || (!picked && !canResume)
   runButton.textContent = canResume && allHaveScores() ? '重新合成未完成的组'
     : canResume ? '继续未完成的组' : '生成两组盲听'
   element('key').required = picked || (canResume && !allHaveScores())
@@ -132,14 +138,17 @@ function progress() {
 }
 
 async function runGroup(job, configuration) {
-  if (job.phase === 'ready' && await getAudio(job)) return
+  if (job.phase === 'ready' && await getBlindAudio(job)) return
   try {
-    if (!job.score) await generate(job, configuration, progress, {guided:job.guided, repair:false, persist:persistRun})
+    if (!job.score) {
+      if (!configuration) throw new Error('缺少已保存的编配。')
+      await generate(job, configuration, progress, {guided:job.guided, repair:false, persist:persistRun})
+    }
     job.phase = 'rendering'
     await persistRun(job)
     progress()
     job.renderAttempt = (job.renderAttempt ?? 0) + 1
-    await renderJob(job, progress, pair.id)
+    await renderJob(job, progress, pair.id, {maxGainDb})
     job.phase = 'ready'
     job.error = undefined
   } catch (error) {
@@ -218,9 +227,11 @@ function showAnswer() {
 }
 
 async function showReady() {
-  const saved = await get('settings', 'ab-ratings:' + pair.id)
+  const [saved,previous] = await Promise.all([
+    get('settings',ratingKey(pair.id)),get('settings',legacyRatingKey(pair.id))
+  ])
   const byId = new Map(saved?.ratings.map(item => [item.candidateId,item]))
-  const audio = await Promise.all(jobs.map(getAudio))
+  const audio = await Promise.all(jobs.map(getBlindAudio))
   if (audio.some(group => !group)) throw new Error('试听缓存缺失，请先重新生成音频。')
   for (const url of objectURLs) URL.revokeObjectURL(url)
   objectURLs.clear()
@@ -240,8 +251,9 @@ async function showReady() {
   element('reveal').disabled = false
   element('ratings').hidden = false
   element('empty').hidden = true
-  status('rating-status',saved ? '已保存的评分已恢复。' : '')
-  status('progress','两组已就绪，可以开始盲听。')
+  status('rating-status',saved ? '已保存的评分已恢复。'
+    : previous ? '旧音频的评分已保留。听完当前合成后，可再保存一份评分。' : '')
+  status('progress','两组已就绪 · 响度补偿上限 +' + maxGainDb + ' dB。')
 }
 
 element('reveal').addEventListener('click',showAnswer)
@@ -249,6 +261,7 @@ element('ratings').addEventListener('submit', async event => {
   event.preventDefault()
   if (saving) return
   saving = true
+  updateResultControls()
   try {
     const secret = element('key').value.trim()
     const ratings = ratingControls.map(({jobId,candidateId,label,scores,reason,usable}) => ({
@@ -256,12 +269,16 @@ element('ratings').addEventListener('submit', async event => {
         .map(({field,select}) => [field,Number(select.value)])),
       lowScoreReason:redactText(reason.value.trim(),secret),usable:usable.checked
     }))
-    await put('settings','ab-ratings:' + pair.id,{pairId:pair.id,ratedAt:now(),ratings,
+    await put('settings',ratingKey(pair.id),{pairId:pair.id,ratedAt:now(),audioProfile,ratings,
       preferredGroup:element('preference').value})
     status('rating-status','评分已保存在这个浏览器。')
+    if (resultsPanel.open) void refreshResults()
   } catch (error) {
     status('rating-status',error.message,true)
-  } finally { saving = false }
+  } finally {
+    saving = false
+    updateResultControls()
+  }
 })
 
 const allHaveScores = () => jobs.length === 2 && jobs.every(job => job.score)
@@ -284,7 +301,7 @@ async function finishGroups(configuration) {
 }
 
 async function act(work) {
-  if (busy) return
+  if (busy || resultBusy) return
   busy = true
   updateControls()
   try { await work() }
@@ -329,7 +346,7 @@ async function openPair(id) {
   element('model').value = pair.model
   element('endpoint').value = pair.endpoint
   for (const job of jobs) {
-    if (job.phase === 'ready' && !await getAudio(job)) job.phase = 'rendering'
+    if (job.phase === 'ready' && !await getBlindAudio(job)) job.phase = 'rendering'
   }
   if (!pendingRecord()) return showReady()
   if (allHaveScores()) {
@@ -345,6 +362,78 @@ history.addEventListener('change',() => void act(async () => {
   const saved = await get('settings',libraryKey)
   await put('settings',libraryKey,{...saved,selected})
 }))
+
+function updateResultControls() {
+  downloadRecords.disabled = busy || resultBusy || saving || (!library?.pairs.length && !hasSamples)
+  importResults.disabled = busy || resultBusy || saving
+}
+
+const printable = value => value === null ? '—' : value.toFixed(2)
+async function refreshResults() {
+  try {
+    const samples = await loadSamples(library?.pairs ?? [])
+    const result = summarize(samples)
+    hasSamples = result.sampleCount > 0
+    updateResultControls()
+    element('sample-count').textContent =
+      result.sampleCount + ' 条评分 · ' + result.photoCount + ' 张图 · ' + result.reviewerCount + ' 个评审来源'
+    element('conclusion').textContent = !result.votesCast
+      ? '保存整体偏好后，这里会显示投票结果。'
+      : result.preferredVersion
+        ? '这批测试里，' + (result.preferredVersion === 'guided' ? '新版' : '现版') + '获票更多。'
+        : '这批测试里，现版与新版的票数持平。'
+    const rows = [
+      ['整体偏好票',result.votes.current,result.votes.guided,result.votesCast],
+      ...Object.entries(dimensions).map(([key,name]) => {
+        const stat = result.dimensions[key]
+        return [name+'均分',printable(stat.current),printable(stat.guided),stat.count]
+      }),
+      ['愿意留下',...['current','guided'].map(version => {
+        const side = result.usability[version]
+        return side.tested ? side.usable + ' / ' + side.tested : '—'
+      }),'—'],
+      ['平均模型耗时（秒）',printable(result.modelSeconds.current),printable(result.modelSeconds.guided),result.modelSeconds.count]
+    ]
+    element('result-rows').replaceChildren(...rows.map(([name,...values]) => {
+      const row = node('tr')
+      row.append(node('th',name,{scope:'row'}),...values.map(value => node('td',String(value))))
+      return row
+    }))
+    element('tie-count').textContent = '差不多 ' + result.votes.tie + ' 票。未选整体偏好 ' +
+      (result.sampleCount - result.votesCast) + ' 条。均分只使用两版都打了该项分数的记录。'
+  } catch (error) {
+    status('results-status',error.message,true)
+  }
+}
+
+resultsPanel.addEventListener('toggle',() => { if (resultsPanel.open) void refreshResults() })
+
+async function resultAction(action) {
+  if (busy || resultBusy || saving) return
+  resultBusy = true
+  updateControls()
+  try { await action() }
+  catch (error) { status('results-status',error.message,true) }
+  finally { resultBusy = false; updateControls() }
+}
+
+downloadRecords.addEventListener('click',() => void resultAction(async () => {
+  status('results-status','正在打包盲听记录…')
+  await downloadBlindRecords(library.pairs,message => status('results-status',message))
+  status('results-status','盲听 ZIP 已交给浏览器下载。')
+}))
+
+importResults.addEventListener('change',() => {
+  const file = importResults.files[0]
+  importResults.value = ''
+  if (!file) return
+  void resultAction(async () => {
+    status('results-status','正在读取其他评审的盲听 ZIP…')
+    const result = await importBlindSamples(file)
+    await refreshResults()
+    status('results-status','读取 ' + result.read + ' 条评分。汇总共 ' + element('sample-count').textContent + '。')
+  })
+})
 
 async function restore() {
   library = await get('settings',libraryKey)

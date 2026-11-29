@@ -5,3 +5,11 @@
 .answer-group { padding-top: 10px; border-top: 1px solid var(--line); }
 .answer-group ol { margin: 5px 0 0; padding-left: 22px; }
 @media (max-width: 910px) { .comparison-groups { grid-template-columns: 1fr; } }
+
+.results-panel { margin-top: 18px; }
+.results-panel > summary { color: var(--ink); font-weight: 650; }
+.results-body { margin-top: 14px; }
+.result-table { overflow-x: auto; }
+.result-table table { border-collapse: collapse; width: 100%; text-align: left; }
+.result-table th, .result-table td { padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); }
+.results-body .deck-actions { justify-content: flex-start; align-items: end; gap: 14px; }

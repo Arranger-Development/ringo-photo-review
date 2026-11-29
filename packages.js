@@ -13,7 +13,7 @@ const makeJson = value => new Blob([JSON.stringify(value, null, 2) + '\n'])
 const compatibility = 'ringo-photo-arrangements'
 const resultsFormat = 'ringo-photo-ratings'
 
-async function archive(entries) {
+export async function archive(entries) {
   const chunks = []
   let error
   let size = 0

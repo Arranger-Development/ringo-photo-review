@@ -58,7 +58,25 @@
       <section id="answer" class="stack library" hidden aria-label="版本与音乐方向"></section>
     </section>
   </div>
+  <details class="panel results-panel" id="results-panel">
+    <summary>评分汇总与导出</summary>
+    <div class="stack results-body">
+      <p class="muted">汇总会显示真实版本，适合盲听结束后查看。采用 +20 dB 上限的评分参与汇总。</p>
+      <p id="sample-count" class="muted"></p>
+      <p id="conclusion"></p>
+      <div class="result-table"><table>
+        <thead><tr><th scope="col">指标</th><th scope="col">现版</th><th scope="col">新版</th><th scope="col">样本数</th></tr></thead>
+        <tbody id="result-rows"></tbody>
+      </table></div>
+      <p id="tie-count" class="muted"></p>
+      <div class="deck-actions">
+        <button type="button" id="download-records" disabled>下载盲听记录 ZIP</button>
+        <label>合并其他人的盲听 ZIP<input id="import-ab-results" type="file" accept=".zip,application/zip" disabled></label>
+      </div>
+      <p class="status" id="results-status" role="status"></p>
+    </div>
+  </details>
 </main>
-<script type="module" src="blind.js?v=3"></script>
+<script type="module" src="blind.js?v=5"></script>
 </body>
 </html>

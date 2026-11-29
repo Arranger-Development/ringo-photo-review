@@ -117,25 +117,25 @@ function ffmpeg(...args) {
   return output.join('\n')
 }
 
-function measure(path, filters) {
+function measure(path, filters, allowQuiet = false) {
   const result = ffmpeg('-loglevel', 'info', '-i', path, '-af', filters, '-f', 'null', '-').split('Summary:').at(-1)
   const loudness = Number(result.match(/I:\s+([-\d.]+) LUFS/)?.[1])
   const peak = Number(result.match(/Peak:\s+([-\d.]+) dBFS/)?.[1])
-  return Number.isFinite(loudness) && Number.isFinite(peak) && loudness > -65
+  return Number.isFinite(loudness) && Number.isFinite(peak) && (allowQuiet || loudness > -65)
     ? {loudness, peak}
     : null
 }
 
 function measureWave(path, filters, samplePeak) {
   const initial = measure(path, filters + ',ebur128=peak=true')
-  if (initial) return {...initial, filters, preGainDb:0}
+  if (initial) return {...initial, preGainDb:0}
   const inputPeakDbfs = 20 * Math.log10(samplePeak)
   if (Number.isFinite(inputPeakDbfs) && inputPeakDbfs >= -110) {
     const preGainDb = Math.min(60, Math.max(0, -12 - inputPeakDbfs))
     if (preGainDb > 0) {
       const boosted = filters + ',volume=' + preGainDb.toFixed(3) + 'dB'
       const recovered = measure(path, boosted + ',ebur128=peak=true')
-      if (recovered) return {...recovered, filters:boosted, preGainDb}
+      if (recovered) return {...recovered, preGainDb}
     }
   }
   throw new Error(path + ' 的响度无法测量。')
@@ -157,7 +157,7 @@ async function measured(stage, context, work) {
   }
 }
 
-async function render(score, listening, catalog, notify) {
+async function render(score, listening, catalog, maxGainDb, notify) {
   const timbres = new Map(catalog.map(timbre => [timbre.id, timbre]))
   const rendered = []
   try {
@@ -170,7 +170,7 @@ async function render(score, listening, catalog, notify) {
         engine.FS.writeFile(path, bytes)
         const filters = 'atrim=end=' + duration.toFixed(6) + ',afade=t=out:st=' + (duration - 0.15).toFixed(6) + ':d=0.15'
         const calibration = measureWave(path, filters, samplePeak)
-        return {path, candidate, duration, ...calibration, synthesisMs:performance.now() - started}
+        return {path, candidate, duration, filters, ...calibration, synthesisMs:performance.now() - started}
       })
       rendered.push(step)
     }
@@ -181,15 +181,20 @@ async function render(score, listening, catalog, notify) {
       results.push(await measured('mp3_encode', {candidateId:candidate.id, label:candidate.label}, () => {
         const started = performance.now()
         const mp3 = candidate.label + '.mp3'
-        ffmpeg('-loglevel', 'error', '-i', path, '-af', filters + ',volume=' + (target - loudness).toFixed(3) + 'dB',
+        // Pre-gain makes the loudness meter see quiet audio. Apply the total gain once to the original wave.
+        const requestedGainDb = preGainDb + target - loudness
+        const gainDb = Math.min(maxGainDb ?? Infinity, requestedGainDb)
+        const gainCapped = gainDb < requestedGainDb
+        ffmpeg('-loglevel', 'error', '-i', path, '-af', filters + ',volume=' + gainDb.toFixed(3) + 'dB',
           '-c:a', 'libmp3lame', '-q:a', '2', '-metadata', 'title=' + candidate.label, mp3)
-        const result = measure(mp3, 'ebur128=peak=true')
-        if (!result || Math.abs(result.loudness - target) > 1.1 || result.peak >= -0.3)
+        const result = measure(mp3, 'ebur128=peak=true', gainCapped)
+        if (!result || result.peak >= -0.3 || (!gainCapped && Math.abs(result.loudness - target) > 1.1))
           throw new Error('试听 ' + candidate.label + ' 的响度或峰值异常。')
         return {
           id:candidate.id, audio:new Blob([engine.FS.readFile(mp3)], {type:'audio/mpeg'}),
           render:{durationSeconds:duration, synthesisMs, encodingMs:performance.now() - started,
-            targetLufs:target, lufs:result.loudness, peakDbfs:result.peak, preGainDb}
+            targetLufs:target, lufs:result.loudness > -65 ? result.loudness : null,
+            peakDbfs:result.peak, preGainDb, gainDb, gainCapped}
         }
       }))
     }
@@ -206,7 +211,7 @@ async function render(score, listening, catalog, notify) {
 self.onmessage = async ({data}) => {
   try {
     await measured('worker_init', {}, () => prepare(data.font, data.codec))
-    const results = await render(data.score, data.listening, data.timbres,
+    const results = await render(data.score, data.listening, data.timbres, data.maxGainDb,
       status => self.postMessage({status}))
     self.postMessage({results})
   } catch (error) { self.postMessage({error:error.message || '音频合成失败。'}) }
