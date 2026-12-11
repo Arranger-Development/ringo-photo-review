@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://*.aliyuncs.com; img-src 'self' blob:; media-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://*.aliyuncs.com https://maas.qianwenaiapi.com; img-src 'self' blob:; media-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Ringo · 照片编配听评</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
 <main>
@@ -17,6 +17,7 @@
       <a id="single-tab" href="?mode=single">单图验证</a>
       <a id="review-tab" href="?mode=review">批量听评</a>
       <a href="ab/">新旧盲听</a>
+      <a href="training/">权重训练</a>
     </nav>
   </header>
   <p id="fatal" class="error" hidden role="alert"></p>
@@ -30,7 +31,8 @@
         <details>
           <summary>百炼接入设置</summary>
           <label>Base URL<input id="endpoint" type="url" value="https://dashscope.aliyuncs.com/compatible-mode/v1" spellcheck="false" required></label>
-          <label>模型 ID<input id="model" value="qwen3.8-flash" required></label>
+          <label>模型 ID<select id="model"><option>qwen3.8-flash</option></select></label>
+          <label hidden>自定义模型 ID<input id="custom-model" maxlength="100" autocomplete="off" spellcheck="false" disabled></label>
         </details>
         <button class="primary" id="generate-button" type="submit">生成试听</button>
       </form>
@@ -80,6 +82,6 @@
     </section>
   </section>
 </main>
-<script type="module" src="app.js?v=8"></script>
+<script type="module" src="app.js?v=12"></script>
 </body>
 </html>

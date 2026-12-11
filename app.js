@@ -1,12 +1,18 @@
-import {dimensions, makeRating} from './library.js'
-import {defaultEndpoint, defaultModel, endpointFrom, generate} from './qwen.js?v=7'
-import {duration, hash, id, now, renderVersion, validatePhoto} from './score.js'
-import {getAudio, renderJob} from './renderer.js?v=5'
+import {dimensions, makeRating, withRatingModel} from './library.js?v=2'
+import {defaultEndpoint, endpointFrom, generate} from './qwen.js?v=10'
+import {bindModelField} from './model-field.js'
+import {duration, hash, id, now, renderVersion, validatePhoto} from './score.js?v=3'
+import {getAudio, putAudio, renderJob} from './renderer.js?v=10'
 import {all, allKeys, get, photoKey, put} from './storage.js?v=2'
-import {exportRatings, exportRuns, importDeck, mergeResults, ratingKey, saveFile, saveRating} from './packages.js?v=5'
+import {archive, exportRatings, exportRuns, importDeck, mergeResults, ratingKey, saveFile, saveRating} from './packages.js?v=11'
 import {failure, importAuditFiles, recordEvent, redactText, startTrace} from './diagnostics.js?v=2'
+import {reviewer as browserReviewer} from './ab/results.js?v=2'
+import {addRatingControls,hasRating,ratingValue} from './training/rating-card.js?v=1'
+import {trainingFeedbackEntries} from './training/review-pack.js?v=1'
+import {trainingGainCap} from './training/playback.js?v=1'
 
 const element = id => document.getElementById(id)
+const modelField = bindModelField()
 const phaseNames = {queued:'待生成', intent:'千问读图', arrange:'千问编配', repair:'补生成',
   rendering:'合成 MP3', ready:'可试听', failed:'可重试'}
 const runs = new Map()
@@ -25,6 +31,7 @@ let singleRenderEpoch = 0
 let deckRenderEpoch = 0
 const singleURLs = new Set()
 const deckURLs = new Set()
+const trainingReviewDrafts = new Map()
 
 function node(tag, label, extra = {}) {
   const result = Object.assign(document.createElement(tag), extra)
@@ -218,10 +225,8 @@ async function renderSingle() {
 
 function config() {
   const key = element('key').value.trim()
-  const model = element('model').value.trim()
   if (!/^[!-~]{1,1024}$/.test(key)) throw new Error('请填写当前会话使用的百炼 API Key。')
-  if (!/^[a-zA-Z0-9._-]{1,100}$/.test(model || defaultModel)) throw new Error('模型 ID 格式无效。')
-  return {key, model:model || defaultModel, endpoint:endpointFrom(element('endpoint').value || defaultEndpoint)}
+  return {key, model:modelField.read(), endpoint:endpointFrom(element('endpoint').value || defaultEndpoint)}
 }
 
 function changed(job) {
@@ -457,6 +462,7 @@ async function updateMerged() {
 element('export-merged').addEventListener('click', event => {
   void withDownload(event.currentTarget, 'single-status', async () => {
     const records = (await all('ratings')).filter(item => item.scope === 'mine')
+      .map(record => withRatingModel(record,runs.get(record.photoId)?.model))
     return exportRatings(null, records, new Set(records.map(item => item.photoId)).size)
   }, 'Ringo-汇总评分', {scope:'merge'})
 })
@@ -465,7 +471,10 @@ const reviewer = () => element('rater').value.trim()
 function setReviewer(value) {
   element('rater').value = element('single-rater').value = value
 }
-const isRated = job => deckRatings.some(record => record.photoId === job.id && record.raterId === reviewer())
+const isRated = job => {
+  const record = deckRatings.find(record=>record.photoId===job.id && record.raterId===reviewer())
+  return job.trainingReview ? job.listening.every(item=>hasRating(record?.candidates[item.id])) : Boolean(record)
+}
 const currentRatings = () => deckRatings.filter(record => record.raterId === reviewer())
 function deckProgress() {
   if (!currentDeck) return
@@ -547,7 +556,9 @@ function scoresForm(job, audio, {rater, previous, scope, packId, urls, onSaved, 
     save.disabled = disabled
     if (next) next.disabled = disabled
   }
-  form.append(rubric, cards, noneLabel, labelControl('备注', note), actions, message)
+  const model = withRatingModel(previous ?? {},job.model).model
+  form.append(node('p',model ? '生成模型 '+model : '生成模型未记录',{className:'muted'}),
+    rubric, cards, noneLabel, labelControl('备注', note), actions, message)
   form.addEventListener('submit', async event => {
     event.preventDefault()
     setSaving(true)
@@ -564,7 +575,7 @@ function scoresForm(job, audio, {rater, previous, scope, packId, urls, onSaved, 
         if (fields.usable.checked) usable.push(id)
         if (fields.favorite.checked) favorites.push(id)
       }
-      const record = makeRating({...job, candidates:job.listening}, rater,
+      const record = makeRating({...job, model, candidates:job.listening}, rater,
         {scores, favorites, usable, none:none.checked, note:redactText(note.value, currentKey())})
       await saveRating(scope, record)
       await trace.finish('succeeded')
@@ -581,11 +592,73 @@ function scoresForm(job, audio, {rater, previous, scope, packId, urls, onSaved, 
   return form
 }
 
+function trainingReviewForm(job,audio,deck,rater,onSaved) {
+  const form = node('form')
+  const cards = node('div',undefined,{className:'players'})
+  const message = node('p',undefined,{className:'status',role:'status'})
+  const save = node('button','保存评分',{type:'submit',className:'primary',disabled:true})
+  const key = JSON.stringify([deck.id,job.id,rater])
+  if (!trainingReviewDrafts.has(key)) trainingReviewDrafts.set(key,new Map())
+  const draft = trainingReviewDrafts.get(key)
+  let saved = deckRatings.find(record=>record.photoId===job.id && record.raterId===rater)
+  const showDraft = () => {
+    save.disabled = !draft.size
+    if (draft.size) {
+      message.textContent = '有未保存的评分。'
+      message.classList.remove('error')
+    }
+  }
+  for (const candidate of job.listening) {
+    const clip = audio.find(item=>item.id===candidate.id)
+    if (!clip) continue
+    const card = node('fieldset',undefined,{className:'player'})
+    card.append(node('legend',candidate.label),play(candidate,clip.audio,deckURLs,job,deck.id))
+    addRatingControls(card,candidate.label,draft.get(candidate.id) ?? saved?.candidates[candidate.id],rating=>{
+      draft.set(candidate.id,rating)
+      showDraft()
+    })
+    cards.append(card)
+  }
+  form.append(cards,save,message)
+  showDraft()
+  if (!draft.size && saved) message.textContent = '评分已保存。'
+  let saving = false
+  form.addEventListener('submit',async event=>{
+    event.preventDefault()
+    if (!draft.size || saving) return
+    saving = true
+    save.disabled = true
+    const changes = new Map(draft)
+    const trace = startTrace('browser','rating_save',{packId:deck.id,photoId:job.id,scope:'training_review'})
+    try {
+      if (!rater) throw new Error('请先填写评审名。')
+      const reviewerId = await hash(JSON.stringify([await browserReviewer(),rater]))
+      const savedAt = now()
+      const candidates = {...saved?.candidates,...Object.fromEntries([...changes].map(([id,value])=>[
+        id,{...ratingValue(value),reason:redactText(value.reason,currentKey()),savedAt}
+      ]))}
+      const record = {photoId:job.id,raterId:rater,reviewerId,candidates,savedAt}
+      await saveRating(deck.id,record)
+      saved = record
+      for (const [id,value] of changes) if (draft.get(id)===value) draft.delete(id)
+      message.textContent = '评分已保存。'
+      message.classList.remove('error')
+      onSaved(record)
+      await trace.finish('succeeded')
+    } catch (error) {
+      message.textContent = error.message
+      message.classList.add('error')
+      await trace.finish('failed',diagnosticFailure(error,'rating_save_failed'))
+    } finally { saving = false; save.disabled = !draft.size }
+  })
+  return form
+}
+
 async function renderCard() {
   const epoch = ++deckRenderEpoch
   const deck = currentDeck
   const job = deck && deckPhotos[deck.selected]
-  const audio = job && job.phase === 'ready' ? await getAudio(job) : undefined
+  const audio = job && (job.phase === 'ready' || job.trainingReview) ? await getAudio(job) : undefined
   if (epoch !== deckRenderEpoch) return
   const target = element('review-detail')
   target.hidden = !job
@@ -605,17 +678,18 @@ async function renderCard() {
   }
   row.append(position, actions)
   target.append(row, heading, photoView(job, deckURLs))
-  if (audio) {
+  if (audio?.length) {
     const rater = reviewer()
-    target.append(scoresForm(job, audio, {
+    const onSaved = record => {
+      if (deck !== currentDeck) return
+      const key = ratingKey(deck.id, record)
+      deckRatings = deckRatings.filter(item => ratingKey(deck.id, item) !== key).concat({...record, scope:deck.id})
+      deckProgress()
+    }
+    target.append(job.trainingReview ? trainingReviewForm(job,audio,deck,rater,onSaved) : scoresForm(job, audio, {
       rater, previous:deckRatings.find(record => record.photoId === job.id && record.raterId === rater),
       scope:deck.id, packId:deck.id, urls:deckURLs,
-      onSaved:record => {
-        if (deck !== currentDeck) return
-        const key = ratingKey(deck.id, record)
-        deckRatings = deckRatings.filter(item => ratingKey(deck.id, item) !== key).concat({...record, scope:deck.id})
-        deckProgress()
-      },
+      onSaved,
       advance:{
         label:deck.selected === deck.photos.length - 1 ? '保存并完成' : '保存并下一张',
         run:async () => {
@@ -626,7 +700,8 @@ async function renderCard() {
         }
       }
     }))
-  } else {
+  }
+  if (!audio?.length || job.phase === 'failed') {
     const text = job.phase === 'failed' ? job.error : '试听在合成队列中，准备好后会出现在这里。'
     target.append(node('p', text, {className:job.phase === 'failed' ? 'error' : 'muted'}))
     if (job.phase === 'failed') {
@@ -639,6 +714,26 @@ async function renderCard() {
       target.append(retry)
     }
   }
+}
+
+async function renderTrainingReview(job,deck,update) {
+  const cached = new Map((await getAudio(job) ?? []).map(clip=>[clip.id,clip]))
+  const issues = []
+  for (const [index,item] of job.listening.entries()) {
+    if (cached.has(item.id)) continue
+    const score = {...job.score,candidates:[job.score.candidates[item.arrangementIndex]]}
+    const task = {...job,id:job.id+'-'+item.id,score,listening:[{...item,arrangementIndex:0}]}
+    try {
+      const [clip] = await renderJob(task,message=>update('候选 '+item.label+' · '+message),deck.id,{
+        targetLufs:item.targetLufs,maxGainDb:trainingGainCap
+      })
+      if (clip?.id!==item.id || !clip.audio?.size) throw new Error('缺少可播放的音频。')
+      cached.set(item.id,clip)
+      await putAudio(job,undefined,job.listening.flatMap(entry=>cached.has(entry.id)?[cached.get(entry.id)]:[]))
+    } catch (error) { issues.push(item.label+' · '+error.message) }
+    update('合成 '+(index+1)+' / '+job.listening.length+' · '+cached.size+' 套可听')
+  }
+  if (issues.length) throw new Error(issues.join('；'))
 }
 
 async function processDeck() {
@@ -658,9 +753,11 @@ async function processDeck() {
       await put('photos', photoKey(deck.id, job.id), job)
       if (currentDeck === deck) deckProgress()
       try {
-        await renderJob(job, message => {
+        const update = message => {
           if (currentDeck === deck) status('review-status', '第 ' + (deck.photos.indexOf(job.id) + 1) + ' 张 · ' + message)
-        }, deck.id)
+        }
+        if (job.trainingReview) await renderTrainingReview(job,deck,update)
+        else await renderJob(job,update,deck.id)
         job.phase = 'ready'
         job.error = undefined
       } catch (error) {
@@ -767,8 +864,15 @@ element('retry-renders').addEventListener('click', () => {
 })
 element('export-ratings').addEventListener('click', event => {
   const deck = currentDeck
+  if (deck.trainingReview) {
+    void withDownload(event.currentTarget,'review-status',()=>archive(trainingFeedbackEntries(deck,currentRatings())),
+      'Ringo-训练评审结果',{packId:deck.id,scope:'training_review'})
+    return
+  }
+  const models = new Map(deckPhotos.map(job => [job.id,job.model]))
+  const records = currentRatings().map(record => withRatingModel(record,models.get(record.photoId)))
   void withDownload(event.currentTarget, 'review-status',
-    () => exportRatings(deck.id, currentRatings(), deck.photos.length), 'Ringo-听评结果', {packId:deck.id, scope:'review'})
+    () => exportRatings(deck.id, records, deck.photos.length), 'Ringo-听评结果', {packId:deck.id, scope:'review'})
 })
 
 async function restoreRun(run) {

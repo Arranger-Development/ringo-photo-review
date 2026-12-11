@@ -54,7 +54,7 @@ export function validateIntent(intent) {
   if (range && range.min > range.max) throw new Error('音乐意图的 BPM 区间无效。')
 }
 
-export function normalizeModelScore(score, count) {
+export function normalizeModelScore(score, count, {trim = true, allowCompact = true} = {}) {
   if (!Array.isArray(score?.candidates) || score.candidates.length !== count)
     throw new Error('期望 ' + count + ' 套编配，千问返回的数量不匹配。')
   for (const candidate of score.candidates) {
@@ -62,6 +62,7 @@ export function normalizeModelScore(score, count) {
       if (!Array.isArray(track.events)) continue
       track.events = track.events.map(event => {
         if (!Array.isArray(event)) return event
+        if (!allowCompact) throw new Error('MIDI 音符须使用含起音、时长、音高和力度字段的 JSON 对象。')
         if (event.length !== noteFields.length) throw new Error('编配包含长度不正确的 MIDI 音符。')
         return Object.fromEntries(noteFields.map((field, index) => [field, event[index]]))
       })
@@ -73,13 +74,42 @@ export function normalizeModelScore(score, count) {
     for (const track of candidate.tracks) {
       track.events.sort((a, b) => a.startTick - b.startTick || a.midi - b.midi)
       for (const note of track.events) {
-        if (note.startTick + note.durationTicks <= loopEnd) continue
+        if (!trim || note.startTick + note.durationTicks <= loopEnd) continue
         note.durationTicks = loopEnd - note.startTick
         trimmed++
       }
     }
   }
   return trimmed
+}
+
+export function checkCandidate(candidate, catalog) {
+  let percussionTracks = 0
+  const tracks = []
+  for (const track of candidate.tracks) {
+    const timbre = catalog.byId.get(track.timbreId)
+    if (!timbre) throw new Error(track.timbreId + ' 不在音色目录中。')
+    const percussion = timbre.kind === 'percussion'
+    if (percussion && ++percussionTracks > 1) throw new Error('有多条打击乐轨。')
+    const ends = new Map()
+    const notes = []
+    for (const note of track.events) {
+      const {startTick, durationTicks, midi} = note
+      const end = startTick + durationTicks
+      const allowed = percussion
+        ? (timbre.drumNotes?.some(item => item.midi === midi) ||
+          timbre.drumMidiRanges?.some(([low, high]) => midi >= low && midi <= high))
+        : midi >= (timbre.midiMin ?? 0) && midi <= (timbre.midiMax ?? 127)
+      if (!allowed) throw new Error(track.timbreId + ' 的 MIDI ' + midi + ' 超出音域或鼓件表。')
+      if (end > loopEnd) throw new Error(track.timbreId + ' 的 MIDI ' + midi + ' 超出四小节。')
+      if (startTick < (ends.get(midi) ?? 0))
+        throw new Error(track.timbreId + ' 的 MIDI ' + midi + ' 同音高重叠。')
+      ends.set(midi, end)
+      notes.push([startTick, midi, durationTicks])
+    }
+    tracks.push(JSON.stringify([track.timbreId, notes]))
+  }
+  return JSON.stringify([candidate.bpm, tracks.sort()])
 }
 
 export function scoreIssues(score, catalog, count, preferred = []) {
@@ -92,32 +122,7 @@ export function scoreIssues(score, catalog, count, preferred = []) {
   for (const index of ordered) {
     try {
       const candidate = score.candidates[index]
-      let percussionTracks = 0
-      const tracks = []
-      for (const track of candidate.tracks) {
-        const timbre = catalog.byId.get(track.timbreId)
-        if (!timbre) throw new Error(track.timbreId + ' 不在音色目录中。')
-        const percussion = timbre.kind === 'percussion'
-        if (percussion && ++percussionTracks > 1) throw new Error('有多条打击乐轨。')
-        const ends = new Map()
-        const notes = []
-        for (const note of track.events) {
-          const {startTick, durationTicks, midi} = note
-          const end = startTick + durationTicks
-          const allowed = percussion
-            ? (timbre.drumNotes?.some(item => item.midi === midi) ||
-              timbre.drumMidiRanges?.some(([low, high]) => midi >= low && midi <= high))
-            : midi >= (timbre.midiMin ?? 0) && midi <= (timbre.midiMax ?? 127)
-          if (!allowed) throw new Error(track.timbreId + ' 的 MIDI ' + midi + ' 超出音域或鼓件表。')
-          if (end > loopEnd) throw new Error(track.timbreId + ' 的 MIDI ' + midi + ' 超出四小节。')
-          if (startTick < (ends.get(midi) ?? 0))
-            throw new Error(track.timbreId + ' 的 MIDI ' + midi + ' 同音高重叠。')
-          ends.set(midi, end)
-          notes.push([startTick, midi, durationTicks])
-        }
-        tracks.push(JSON.stringify([track.timbreId, notes]))
-      }
-      const fingerprint = JSON.stringify([candidate.bpm, tracks.sort()])
+      const fingerprint = checkCandidate(candidate, catalog)
       if (identities.has(fingerprint)) throw new Error('与另一套编配重复。')
       identities.add(fingerprint)
     } catch (error) {

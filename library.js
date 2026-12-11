@@ -1,4 +1,5 @@
 import {openZip} from './zip.js';
+import {modelIdPattern} from './model-field.js?v=2';
 
 export const dimensions = {photoMatch:'贴图', arrangement:'编配', timbre:'音色'};
 const hashPattern = /^[0-9a-f]{64}$/;
@@ -6,6 +7,11 @@ const mimeTypes = ['image/jpeg','image/png'];
 const maxJson = 1024 * 1024;
 const ratingKey = (photoId, raterId) => JSON.stringify([photoId,raterId]);
 const order = job => job.candidates.map(candidate => candidate.id);
+
+export function withRatingModel(record, configuredModel) {
+  const model = [configuredModel,record.model].find(value => typeof value === 'string' && modelIdPattern.test(value));
+  return {...record,model:model ?? null};
+}
 
 function verifyRating(job, record) {
   const rater = record.raterId;
@@ -32,7 +38,7 @@ export function mergeRating(ratings, jobs, record) {
   if (!job || !verifyRating(job,record)) return false;
   const key = ratingKey(record.photoId,record.raterId);
   if (!ratings.has(key) || Date.parse(record.ratedAt) >= Date.parse(ratings.get(key).ratedAt)) {
-    ratings.set(key,record);
+    ratings.set(key,withRatingModel(record,job.model));
     return true;
   }
   return false;
@@ -45,7 +51,7 @@ export function makeRating(job,raterId,values) {
     scores:values.scores, favorites:values.favorites, usable:values.usable, none:values.none,
     note:values.note.trim(), ratedAt:new Date().toISOString()};
   if (!verifyRating(job,record)) throw new Error('请填好三项评分，并选择首选或「都不合适」。');
-  return record;
+  return withRatingModel(record,job.model);
 }
 
 export async function loadLibrary(file) {
@@ -79,7 +85,7 @@ export async function loadLibrary(file) {
           || !hashPattern.test(candidate.audioSha256) || !zip.has(folder+candidate.label+'.mp3')))
         throw new Error('试听清单不完整。');
       jobs.set(id,{id, name:state.name, mimeType:state.mimeType, photoSha256:state.photoSha256,
-        createdAt:state.createdAt, candidates, folder});
+        createdAt:state.createdAt, model:state.model, candidates, folder});
     } catch {
       skipped.push(folder.split('/').at(-2));
     }

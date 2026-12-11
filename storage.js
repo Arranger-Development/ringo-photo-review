@@ -37,5 +37,15 @@ export const get = (store, key) => access(store, 'readonly', target => target.ge
 export const all = store => access(store, 'readonly', target => target.getAll())
 export const allKeys = store => access(store, 'readonly', target => target.getAllKeys())
 export const put = (store, key, value) => access(store, 'readwrite', target => target.put(value, key))
+export async function putMany(store, entries) {
+  const db = await database()
+  return new Promise((resolve,reject)=>{
+    const transaction = db.transaction(store,'readwrite')
+    transaction.oncomplete = resolve
+    transaction.onabort = () => reject(transaction.error)
+    const target = transaction.objectStore(store)
+    for (const [key,value] of entries) target.put(value,key)
+  })
+}
 export const photoKey = (deck, id) => deck + '/' + id
 export const audioKey = (id, candidates) => id + '/' + candidates.map(candidate => candidate.id).join('-')

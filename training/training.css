@@ -1,0 +1,12 @@
+.masthead nav { flex-wrap: wrap; }
+.export-panel { margin-top: 18px; }
+.export-actions, .similar-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+#photo-name { overflow-wrap: anywhere; }
+.training-round { border-top: 1px solid var(--line); padding-top: 14px; }
+.training-round .player { align-content: start; gap: 9px; min-width: 0; }
+.training-round legend { font-weight: 650; max-width: 100%; overflow-wrap: anywhere; }
+.training-round .player:has(.slot-status) { background: var(--paper); }
+.training-round .rating-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+#generation details label { margin-top: 8px; }
+#run-list li button span { min-width: 0; }
+@media (max-width: 730px) { .masthead nav { margin-left: 0; } }

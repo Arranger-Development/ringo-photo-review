@@ -10,13 +10,14 @@ export const defaultModel = 'qwen3.8-flash'
 export function endpointFrom(value) {
   const url = new URL(value.trim())
   const official = /^(?:(?:dashscope(?:-intl|-us)?|token-plan)\.(?:[a-z0-9-]+\.maas\.)?|[a-z0-9-]+\.[a-z0-9-]+\.maas\.)aliyuncs\.com$/
-  if (url.protocol !== 'https:' || !official.test(url.hostname) || url.port || url.username || url.password ||
+  const hostAllowed = official.test(url.hostname) || url.hostname === 'maas.qianwenaiapi.com'
+  if (url.protocol !== 'https:' || !hostAllowed || url.port || url.username || url.password ||
     url.search || url.hash || !/^\/compatible-mode\/v1(?:\/chat\/completions)?\/?$/.test(url.pathname))
     throw new Error('请填写百炼官方的 HTTPS 兼容 Base URL。')
   return url.origin + '/compatible-mode/v1'
 }
 
-function imageData(blob) {
+export function imageData(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(reader.result)
@@ -27,7 +28,7 @@ function imageData(blob) {
 
 const saveRun = job => put('runs', job.id, job)
 
-async function fetchReply(config, phase, prompt, schema, content, job, changed, extra, {schemaName, persist}) {
+export async function fetchReply(config, phase, prompt, schema, content, job, changed, extra, {schemaName, persist}) {
   const payload = {
     model: config.model,
     messages: [{role:'system', content:prompt}, {role:'user', content}],
@@ -166,7 +167,7 @@ async function fetchReply(config, phase, prompt, schema, content, job, changed, 
   }
 }
 
-function compactSchema(scoreSchema, count) {
+export function compactSchema(scoreSchema, count) {
   const schema = structuredClone(scoreSchema)
   schema.properties.candidates.minItems = count
   schema.properties.candidates.maxItems = count
@@ -178,15 +179,17 @@ function compactSchema(scoreSchema, count) {
   return schema
 }
 
-function normalizeTimbreAliases(score, catalog) {
+export function normalizeTimbreAliases(score, catalog) {
   const corrections = []
   for (const [index,candidate] of score.candidates.entries()) for (const track of candidate.tracks) {
     const alias = track.timbreId
     if (!alias.startsWith('gm-') || catalog.byId.has(alias)) continue
-    // Accept an exact English GM preset name only when it identifies one catalog entry.
+    const program = alias.match(/^gm-(\d{1,3})$/)?.[1]
+    // GM shorthand names bank 0. Never substitute a variation bank.
     const matches = catalog.timbres.filter(timbre => timbre.kind === 'pitched' && timbre.midiBank === 0 &&
-      timbre.id.startsWith('gm-') && timbre.name.split('/').some(name =>
-        'gm-' + name.trim().toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'') === alias))
+      timbre.id.startsWith('gm-') && (program === undefined ? timbre.name.split('/').some(name =>
+        'gm-' + name.trim().toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'') === alias) :
+        timbre.midiProgram === Number(program)))
     if (matches.length !== 1) continue
     track.timbreId = matches[0].id
     corrections.push({candidateIndex:index,from:alias,to:track.timbreId})

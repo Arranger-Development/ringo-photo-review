@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://*.aliyuncs.com https://maas.qianwenaiapi.com; img-src 'self' blob:; media-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Ringo · 权重训练</title>
+  <link rel="stylesheet" href="../style.css?v=2">
+  <link rel="stylesheet" href="training.css?v=2">
+</head>
+<body>
+<main>
+  <header class="masthead">
+    <div class="brand">Ringo</div>
+    <h1>照片编配听评</h1>
+    <nav aria-label="工作模式">
+      <a href="../?mode=single">单图验证</a>
+      <a href="../?mode=review">批量听评</a>
+      <a href="../ab/">新旧盲听</a>
+      <a href="./" aria-current="page">权重训练</a>
+    </nav>
+  </header>
+  <div class="workspace">
+    <aside class="stack">
+      <form id="generation" class="panel">
+        <h2>新增照片</h2>
+        <label>上传照片<input id="photo" type="file" accept="image/jpeg,image/png"></label>
+        <label>百炼 API Key<input id="key" type="password" autocomplete="off" spellcheck="false"></label>
+        <details>
+          <summary>百炼接入设置</summary>
+          <label>模型 ID<select id="model"></select></label>
+          <label hidden>自定义模型 ID<input id="custom-model" maxlength="100" autocomplete="off" disabled></label>
+          <label>Base URL<input id="endpoint" type="url" value="https://dashscope.aliyuncs.com/compatible-mode/v1"></label>
+        </details>
+        <button type="submit" class="primary" id="start" disabled>生成首轮 4 套</button>
+      </form>
+      <section class="panel stack">
+        <h2>听评记录</h2>
+        <ul id="run-list" aria-label="照片记录"></ul>
+        <p class="muted" id="no-records">还没有听评记录。</p>
+      </section>
+    </aside>
+    <section class="panel card stack" aria-label="编配试听">
+      <div id="empty" class="empty">
+        <h2>上传一张照片开始听评</h2>
+        <p>每轮仅使用「画面关系编配」。</p>
+      </div>
+      <div id="detail" class="stack" hidden>
+        <div class="control-row">
+          <h2 id="photo-name"></h2>
+          <button type="button" id="alternate" disabled>再换一些风格</button>
+        </div>
+        <img id="photo-preview" class="preview" alt="">
+        <div id="rounds" class="stack" aria-label="生成记录"></div>
+      </div>
+      <p id="progress" class="status" role="status"></p>
+    </section>
+  </div>
+  <section class="panel stack export-panel">
+    <h2>训练与导出</h2>
+    <p id="training-count" class="muted"></p>
+    <p id="training-hint" class="muted"></p>
+    <div class="export-actions">
+      <button type="button" id="fit" class="primary" disabled>生成并下载权重 JSON</button>
+      <button type="button" id="export" disabled>下载训练记录 ZIP</button>
+      <button type="button" id="share" disabled>下载评审 ZIP</button>
+      <label>导入评审结果 ZIP<input id="feedback" type="file" accept=".zip,application/zip"></label>
+    </div>
+    <p id="external-status" class="muted"></p>
+    <p id="export-status" class="status" role="status"></p>
+  </section>
+</main>
+<script type="module" src="app.js?v=3"></script>
+</body>
+</html>

@@ -1,10 +1,11 @@
 import {Zip, ZipDeflate, ZipPassThrough} from './vendor/fflate.js'
 import {openZip} from './zip.js'
-import {loadLibrary, mergeRating} from './library.js'
+import {loadLibrary, mergeRating} from './library.js?v=2'
 import {hash, hashPattern, id, loadSpecs, mimeTypes, now, photoIdPattern, photoLimit,
   renderVersion, scoreIssues, validListening, validatePhoto} from './score.js'
 import {all, audioKey, get, photoKey, put} from './storage.js?v=2'
 import {logSchemaVersion, readDiagnostics, redactResponse, requestId, requestLinks, sanitize} from './diagnostics.js?v=2'
+import {importTrainingReview,trainingReviewFormat} from './training/review-pack.js?v=1'
 
 const partLimit = 8 * 1024 * 1024
 const ratingsLimit = 32 * 1024 * 1024
@@ -59,21 +60,22 @@ function errorCodeFor(call) {
   if (call.outcome === 'failed') return 'request_failed'
 }
 
-function callLogs(run, call, audits) {
+export function callLogs(run, call, audits) {
   const {rawResponse, requestSnapshot, ...fields} = call
   const files = []
-  const log = sanitize({...fields, eventId:'qwen:' + call.id, schemaVersion:logSchemaVersion,
-    kind:'qwen_request', category:'qwen', stage:call.phase, photoId:run.id, callId:call.id,
+  const category = {'local-midi-llm':'midi-llm','local-midi-gpt':'midi-gpt'}[call.provider] ?? 'qwen'
+  const log = sanitize({...fields, eventId:category+':' + call.id, schemaVersion:logSchemaVersion,
+    kind:category+'_request', category, stage:call.phase, photoId:run.id, callId:call.id,
     at:call.requestAt, errorCode:errorCodeFor(call) ?? null, photoPath:'photos/' + run.id + '/photo'})
   if (requestSnapshot) {
-    log.requestPath = 'logs/qwen/requests/' + call.id + '.json'
+    log.requestPath = 'logs/'+category+'/requests/' + call.id + '.json'
     files.push([log.requestPath,makeJson(sanitize(requestSnapshot)),true,1])
   }
   if (rawResponse !== undefined) {
     const raw = redactResponse(rawResponse)
     let extension = 'txt'
     try { JSON.parse(raw); extension = 'json' } catch { /* Preserve partial and non-JSON responses as text. */ }
-    log.rawResponsePath = 'logs/qwen/responses/' + call.id + '.' + extension
+    log.rawResponsePath = 'logs/'+category+'/responses/' + call.id + '.' + extension
     files.push([log.rawResponsePath,new Blob([raw]),true,1])
   }
   const providerId = requestId(log.providerRequestId)
@@ -81,10 +83,16 @@ function callLogs(run, call, audits) {
   return {log, files}
 }
 
-async function* archiveLogs({kind, packId, rows, audits = [], links = new Map(), rawCalls = [], files = [], writeFailures}) {
+export async function* archiveLogs({kind, packId, rows, audits = [], links = new Map(), rawCalls = [], files = [], writeFailures}) {
+  const localCategories = ['midi-llm','midi-gpt']
+  const qwenCalls = rawCalls.filter(call => !localCategories.includes(call.category))
+  const localCalls = localCategories.flatMap(category => {
+    const entries = rawCalls.filter(call => call.category === category)
+    return entries.length ? [['logs/'+category+'/calls.jsonl',entries]] : []
+  })
   const index = {schemaVersion:logSchemaVersion, exportedAt:now(), kind, packId, writeFailures, files:[],
-    bailian:{matched:0, unmatched:0, requestsWithoutId:rawCalls.filter(call => !requestId(call.providerRequestId)).length,
-      requestsWithoutAudit:rawCalls.filter(call => requestId(call.providerRequestId) && !call.auditEventId).length}}
+    bailian:{matched:0, unmatched:0, requestsWithoutId:qwenCalls.filter(call => !requestId(call.providerRequestId)).length,
+      requestsWithoutAudit:qwenCalls.filter(call => requestId(call.providerRequestId) && !call.auditEventId).length}}
   const items = [...files]
   const eventRows = rows.filter(row => row.category !== 'render')
   const renderRows = rows.filter(row => row.category === 'render')
@@ -104,7 +112,8 @@ async function* archiveLogs({kind, packId, rows, audits = [], links = new Map(),
   }
   for (const [name, list] of [
     ['logs/browser/events.jsonl', eventRows], ['logs/render/events.jsonl', renderRows],
-    ['logs/qwen/calls.jsonl', rawCalls], ['logs/bailian/audit.jsonl', auditRows]
+    ['logs/qwen/calls.jsonl', qwenCalls], ['logs/bailian/audit.jsonl', auditRows],
+    ...localCalls
   ]) items.push([name,jsonLines(list.sort(byTime)),true,list.length])
   const added = new Set()
   for (const [path, blob, compress, count] of items) {
@@ -168,6 +177,7 @@ async function json(zip, name, limit = partLimit) {
 
 async function prepareDeck(archive, name) {
   const manifest = await json(archive, 'ringo.json', 1024 * 1024)
+  if (manifest?.format === trainingReviewFormat) return importTrainingReview(archive,name,manifest)
   if (manifest.format === resultsFormat)
     throw new Error('这是评分结果。请到「单图验证」的「导入听评结果」导入。')
   if (manifest.format !== compatibility || manifest.schemaVersion !== 1 || !photoIdPattern.test(manifest.packId) ||
@@ -221,9 +231,9 @@ async function prepareLegacyDeck(file) {
   const existing = await get('decks', prefix)
   if (existing) return existing
   for (const item of library.jobs.values()) {
-    const {id, name, createdAt, mimeType, photoSha256, candidates:listening} = item
+    const {id, name, createdAt, mimeType, photoSha256, model, candidates:listening} = item
     const photo = await library.photo(item)
-    await put('photos', photoKey(prefix, id), {id, name, createdAt, mimeType, photoSha256,
+    await put('photos', photoKey(prefix, id), {id, name, createdAt, mimeType, photoSha256, model,
       listening, photo, phase:'queued', cachedOnly:true})
     const audio = []
     for (const candidate of listening) audio.push({id:candidate.id, audio:await library.audio(item, candidate),
@@ -326,10 +336,11 @@ async function mergeResultRecords(file, runs) {
     try { record = JSON.parse(line) } catch { skipped++; continue }
     if (!record || typeof record !== 'object') { skipped++; continue }
     if (record.scores && typeof record.raterId === 'string' && typeof record.photoId === 'string') foundRatings = true
-    const latest = normalized.get(JSON.stringify([record.photoId, record.raterId]))
+    const key = JSON.stringify([record.photoId, record.raterId])
+    const latest = normalized.get(key)
     if ((latest && Date.parse(latest.ratedAt) >= Date.parse(record.ratedAt))
       || !mergeRating(normalized, jobs, record)) { skipped++; continue }
-    await saveRating('mine', record)
+    await saveRating('mine', normalized.get(key))
     added++
   }
   if (fileType === 'jsonl' && !foundRatings)
