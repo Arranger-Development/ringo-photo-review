@@ -19,6 +19,9 @@ nav a[aria-current] { background: var(--card); color: var(--green); font-weight:
 .card { min-height: 370px; }
 .control-row { display: flex; align-items: center; gap: 9px; justify-content: space-between; flex-wrap: wrap; }
 .library { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; }
+.review-round { border-top: 1px solid var(--line); padding-top: 14px; }
+.review-round h4 { font-size: 16px; margin: 0; }
+.review-round > button { justify-self: start; }
 .deck-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 label { display: grid; gap: 4px; font-size: .9rem; font-weight: 550; }
 fieldset { margin: 0; min-width: 0; }

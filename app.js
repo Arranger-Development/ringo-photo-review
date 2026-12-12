@@ -23,15 +23,17 @@ let selectedRun
 let startingRun = false
 let currentDeck
 let deckPhotos = []
+let deckGroups = []
+let groupByRound = new Map()
 let deckRatings = []
 let currentRender
 let renderLoop = false
 let hasArchiveLogs = false
 let singleRenderEpoch = 0
-let deckRenderEpoch = 0
 const singleURLs = new Set()
 const deckURLs = new Set()
-const trainingReviewDrafts = new Map()
+const reviewDrafts = new Map()
+const roundViews = new Map()
 
 function node(tag, label, extra = {}) {
   const result = Object.assign(document.createElement(tag), extra)
@@ -66,10 +68,10 @@ function labelControl(text, control) {
   return label
 }
 
-function play(candidate, blob, urls, job, packId) {
+function play(candidate, blob, urls, job, packId, roundTitle) {
   const player = node('audio', undefined, {controls:true, preload:'none', src:src(blob, urls)})
   const context = {photoId:job.id, candidateId:candidate.id, label:candidate.label, packId}
-  player.setAttribute('aria-label', '试听 ' + candidate.label)
+  player.setAttribute('aria-label', '试听 ' + [roundTitle,candidate.label].filter(Boolean).join(' · '))
   player.addEventListener('play', () => {
     for (const other of document.querySelectorAll('audio')) if (other !== player) other.pause()
     void recordEvent('browser', 'playback', 'started', context)
@@ -471,63 +473,92 @@ const reviewer = () => element('rater').value.trim()
 function setReviewer(value) {
   element('rater').value = element('single-rater').value = value
 }
-const isRated = job => {
-  const record = deckRatings.find(record=>record.photoId===job.id && record.raterId===reviewer())
-  return job.trainingReview ? job.listening.every(item=>hasRating(record?.candidates[item.id])) : Boolean(record)
+function groupReviewPhotos() {
+  const byPhoto = new Map()
+  groupByRound = new Map()
+  for (const [index,job] of deckPhotos.entries()) {
+    if (!job) continue
+    const key = job.photoSha256 || job.id
+    if (!byPhoto.has(key)) byPhoto.set(key,{index:byPhoto.size,deckIndex:index,photo:job,rounds:[]})
+    const group = byPhoto.get(key)
+    group.rounds.push(job)
+    groupByRound.set(job.id,group)
+  }
+  return [...byPhoto.values()].map(group=>{
+    group.rounds.sort((a,b)=>Date.parse(a.createdAt)-Date.parse(b.createdAt))
+    return group
+  })
 }
+const selectedGroup = () => groupByRound.get(currentDeck?.photos[currentDeck.selected]) ?? deckGroups[0]
+const reviewRoundTitle = (group,job) => '第 ' + (group.rounds.indexOf(job) + 1) + ' 轮'
+const isRated = (job,record) => job.trainingReview
+  ? job.listening.every(item=>hasRating(record?.candidates?.[item.id])) : Boolean(record)
 const currentRatings = () => deckRatings.filter(record => record.raterId === reviewer())
 function deckProgress() {
   if (!currentDeck) return
-  const done = deckPhotos.filter(job => job.phase === 'ready').length
-  const rated = deckPhotos.filter(isRated).length
-  const failed = deckPhotos.filter(job => job.phase === 'failed').length
-  element('review-progress').textContent = '已可试听 ' + done + ' / ' + deckPhotos.length +
-    ' · 已评 ' + rated + ' / ' + deckPhotos.length +
-    (failed ? ' · 合成失败 ' + failed + ' 张' : '') +
-    (currentDeck.skipped ? ' · 包内未完成编配 ' + currentDeck.skipped + ' 张' : '')
+  const records = currentRatings()
+  const byRound = new Map(records.map(record=>[record.photoId,record]))
+  const groups = deckGroups.map(group=>({
+    group,
+    ready:group.rounds.every(job=>job.phase === 'ready'),
+    rated:group.rounds.every(job=>isRated(job,byRound.get(job.id))),
+    failed:group.rounds.some(job=>job.phase === 'failed')
+  }))
+  const done = groups.filter(item=>item.ready).length
+  const rated = groups.filter(item=>item.rated).length
+  const failed = groups.filter(item=>item.failed).length
+  element('review-progress').textContent = '全部可试听 ' + done + ' / ' + groups.length + ' 张' +
+    ' · 已评完 ' + rated + ' / ' + groups.length + ' 张' +
+    (failed ? ' · 有轮次待重试 ' + failed + ' 张' : '') +
+    (currentDeck.skipped ? ' · 包内未完成编配 ' + currentDeck.skipped + ' 条' : '')
   element('retry-renders').hidden = !failed || renderLoop
-  element('export-ratings').disabled = !currentRatings().length
+  element('export-ratings').disabled = !records.length
   const jump = element('jump')
-  jump.replaceChildren(...deckPhotos.map((job, index) => node('option',
-    (index + 1) + ' · ' + runTitle(job) + (isRated(job) ? '（已评）' : '（' + (phaseNames[job.phase] ?? job.phase) + '）'),
-    {value:String(index), selected:index === currentDeck.selected})))
+  if (jump.options.length !== groups.length)
+    jump.replaceChildren(...groups.map((_,index)=>node('option',undefined,{value:String(index)})))
+  for (const {group,ready,rated,failed} of groups) {
+    const state = rated ? '已评完' : failed ? '可重试' : ready ? '可试听' : '准备试听中'
+    jump.options[group.index].textContent = (group.index + 1) + ' · ' + group.photo.name + '（' + state + '）'
+  }
+  if (groups.length) jump.value = String(selectedGroup().index)
 }
 
 async function selectCard(index, focus = true) {
   const deck = currentDeck
-  if (!deck || index < 0 || index >= deckPhotos.length) return
-  deck.selected = index
-  await put('decks', deck.id, deck)
-  if (deck !== currentDeck) return
+  const group = deckGroups[index]
+  if (!deck || !group || selectedGroup() === group) return
+  deck.selected = group.deckIndex
   deckProgress()
-  await renderCard()
+  const rendered = renderCard()
   if (focus) element('card-title')?.focus()
+  await Promise.all([put('decks', deck.id, deck),rendered])
 }
 
-function scoresForm(job, audio, {rater, previous, scope, packId, urls, onSaved, advance}) {
+function scoresForm(job, audio, {rater, previous, scope, packId, urls, onSaved, draft, onDraft, roundTitle}) {
   const form = node('form')
   const cards = node('div', undefined, {className:'players'})
   const inputs = new Map()
-  const none = node('input', undefined, {type:'checkbox', checked:previous?.none ?? false})
-  const note = node('textarea', undefined, {maxLength:1000, rows:2, value:previous?.note ?? ''})
+  const values = draft ?? previous
+  const none = node('input', undefined, {type:'checkbox', checked:values?.none ?? false})
+  const note = node('textarea', undefined, {maxLength:1000, rows:2, value:values?.note ?? ''})
   for (const candidate of job.listening) {
     const track = audio.find(item => item.id === candidate.id)
     const card = node('fieldset', undefined, {className:'player'})
-    card.append(node('legend', candidate.label), play(candidate, track.audio, urls, job, packId))
+    card.append(node('legend', candidate.label), play(candidate, track.audio, urls, job, packId,roundTitle))
     const row = node('div', undefined, {className:'dimensions'})
     const points = {}
     for (const [key, label] of Object.entries(dimensions)) {
       const select = node('select', undefined, {required:true})
       select.append(node('option', '—', {value:''}))
       for (let score = 1; score <= 5; score++) select.append(node('option', String(score), {value:String(score)}))
-      select.value = previous?.scores[candidate.id]?.[key] ?? ''
+      select.value = values?.scores?.[candidate.id]?.[key] ?? ''
       points[key] = select
       row.append(labelControl(label, select))
     }
     const picks = node('div', undefined, {className:'picks'})
-    const favorite = node('input', undefined, {type:'checkbox', checked:previous?.favorites.includes(candidate.id) ?? false})
+    const favorite = node('input', undefined, {type:'checkbox', checked:values?.favorites?.includes(candidate.id) ?? false})
     const usable = node('input', undefined, {type:'checkbox',
-      checked:(previous?.usable ?? previous?.favorites)?.includes(candidate.id) ?? false})
+      checked:(values?.usable ?? values?.favorites)?.includes(candidate.id) ?? false})
     favorite.addEventListener('change', () => { if (favorite.checked) { usable.checked = true; none.checked = false } })
     usable.addEventListener('change', () => {
       if (usable.checked) none.checked = false
@@ -546,83 +577,107 @@ function scoresForm(job, audio, {rater, previous, scope, packId, urls, onSaved, 
   const noneLabel = labelControl('都不合适', none)
   noneLabel.className = 'check'
   const actions = node('div', undefined, {className:'deck-actions'})
-  const save = node('button', '保存评分', {type:'submit', className:advance ? '' : 'primary'})
-  const next = advance && node('button', advance.label, {type:'submit', className:'primary'})
-  const message = node('p', previous ? '已保存，可修改。' : '', {className:'status'})
+  const save = node('button', '保存评分', {type:'submit', className:'primary'})
+  const message = node('p', draft ? '有未保存的评分。' : previous ? '已保存，可修改。' : '', {className:'status'})
   message.setAttribute('role', 'status')
   actions.append(save)
-  if (next) actions.append(next)
-  const setSaving = disabled => {
-    save.disabled = disabled
-    if (next) next.disabled = disabled
+  const readValues = () => {
+    const scores = {}
+    const favorites = []
+    const usable = []
+    for (const [id, fields] of inputs) {
+      scores[id] = Object.fromEntries(Object.entries(fields.points).map(([key,input])=>[key,input.value]))
+      if (fields.usable.checked) usable.push(id)
+      if (fields.favorite.checked) favorites.push(id)
+    }
+    return {scores,favorites,usable,none:none.checked,note:note.value}
+  }
+  let revision = 0
+  if (onDraft) {
+    const changed = () => {
+      revision++
+      onDraft(readValues())
+      message.textContent = '有未保存的评分。'
+      message.classList.remove('error')
+    }
+    form.addEventListener('change',changed)
+    note.addEventListener('input',changed)
   }
   const model = withRatingModel(previous ?? {},job.model).model
   form.append(node('p',model ? '生成模型 '+model : '生成模型未记录',{className:'muted'}),
     rubric, cards, noneLabel, labelControl('备注', note), actions, message)
   form.addEventListener('submit', async event => {
     event.preventDefault()
-    setSaving(true)
+    if (save.disabled) return
+    save.disabled = true
+    const submittedRevision = revision
     message.classList.remove('error')
     const trace = startTrace('browser', 'rating_save', {packId, photoId:job.id, scope,
       candidateCount:job.listening.length})
     try {
       if (!rater) throw new Error('请先填写评审名。')
-      const scores = {}
-      const favorites = []
-      const usable = []
-      for (const [id, fields] of inputs) {
-        scores[id] = Object.fromEntries(Object.entries(fields.points).map(([key, input]) => [key, Number(input.value)]))
-        if (fields.usable.checked) usable.push(id)
-        if (fields.favorite.checked) favorites.push(id)
-      }
+      const {scores,favorites,usable,none,note} = readValues()
+      for (const points of Object.values(scores)) for (const key of Object.keys(points)) points[key] = Number(points[key])
       const record = makeRating({...job, model, candidates:job.listening}, rater,
-        {scores, favorites, usable, none:none.checked, note:redactText(note.value, currentKey())})
+        {scores, favorites, usable, none, note:redactText(note,currentKey())})
       await saveRating(scope, record)
       await trace.finish('succeeded')
-      message.textContent = '评分已保存。'
+      if (revision === submittedRevision) {
+        message.textContent = '评分已保存。'
+        onDraft?.(null)
+      }
       await onSaved(record)
-      if (next && event.submitter === next) await advance.run()
     } catch (error) {
       await trace.finish('failed', diagnosticFailure(error, 'rating_save_failed'))
       message.textContent = error.message
       message.classList.add('error')
     }
-    finally { setSaving(false) }
+    finally { save.disabled = false }
   })
   return form
 }
 
-function trainingReviewForm(job,audio,deck,rater,onSaved) {
+function trainingReviewForm(job, deck, {title,rater,urls}, onSaved) {
   const form = node('form')
   const cards = node('div',undefined,{className:'players'})
   const message = node('p',undefined,{className:'status',role:'status'})
   const save = node('button','保存评分',{type:'submit',className:'primary',disabled:true})
   const key = JSON.stringify([deck.id,job.id,rater])
-  if (!trainingReviewDrafts.has(key)) trainingReviewDrafts.set(key,new Map())
-  const draft = trainingReviewDrafts.get(key)
+  if (!reviewDrafts.has(key)) reviewDrafts.set(key,new Map())
+  const draft = reviewDrafts.get(key)
   let saved = deckRatings.find(record=>record.photoId===job.id && record.raterId===rater)
+  let saving = false
+  const shown = new Map()
   const showDraft = () => {
-    save.disabled = !draft.size
+    save.disabled = saving || !draft.size
     if (draft.size) {
       message.textContent = '有未保存的评分。'
       message.classList.remove('error')
     }
   }
-  for (const candidate of job.listening) {
-    const clip = audio.find(item=>item.id===candidate.id)
-    if (!clip) continue
-    const card = node('fieldset',undefined,{className:'player'})
-    card.append(node('legend',candidate.label),play(candidate,clip.audio,deckURLs,job,deck.id))
-    addRatingControls(card,candidate.label,draft.get(candidate.id) ?? saved?.candidates[candidate.id],rating=>{
-      draft.set(candidate.id,rating)
-      showDraft()
-    })
-    cards.append(card)
+  function updateAudio(audio) {
+    let followingCard = null
+    for (const candidate of [...job.listening].reverse()) {
+      if (shown.has(candidate.id)) {
+        followingCard = shown.get(candidate.id)
+        continue
+      }
+      const clip = audio.find(item=>item.id===candidate.id)
+      if (!clip) continue
+      const card = node('fieldset',undefined,{className:'player'})
+      card.append(node('legend',candidate.label),play(candidate,clip.audio,urls,job,deck.id,title))
+      addRatingControls(card,title+' · '+candidate.label,draft.get(candidate.id) ?? saved?.candidates?.[candidate.id],rating=>{
+        draft.set(candidate.id,rating)
+        showDraft()
+      })
+      cards.insertBefore(card,followingCard)
+      shown.set(candidate.id,card)
+      followingCard = card
+    }
   }
   form.append(cards,save,message)
   showDraft()
   if (!draft.size && saved) message.textContent = '评分已保存。'
-  let saving = false
   form.addEventListener('submit',async event=>{
     event.preventDefault()
     if (!draft.size || saving) return
@@ -641,7 +696,7 @@ function trainingReviewForm(job,audio,deck,rater,onSaved) {
       await saveRating(deck.id,record)
       saved = record
       for (const [id,value] of changes) if (draft.get(id)===value) draft.delete(id)
-      message.textContent = '评分已保存。'
+      message.textContent = draft.size ? '有未保存的评分。' : '评分已保存。'
       message.classList.remove('error')
       onSaved(record)
       await trace.finish('succeeded')
@@ -651,69 +706,98 @@ function trainingReviewForm(job,audio,deck,rater,onSaved) {
       await trace.finish('failed',diagnosticFailure(error,'rating_save_failed'))
     } finally { saving = false; save.disabled = !draft.size }
   })
-  return form
+  return {form,updateAudio}
+}
+
+function queueReviewRetry(deck,job) {
+  void recordEvent('browser','render_retry','queued',{
+    packId:deck.id,photoId:job.id,attempt:(job.renderAttempt ?? 0) + 1
+  })
+  job.phase = 'queued'
+  job.error = undefined
+}
+
+async function updateReviewRound(deck,job) {
+  const view = roundViews.get(job.id)
+  if (currentDeck !== deck || !view) return
+  const version = ++view.version
+  const audio = job.phase === 'ready' || job.trainingReview ? await getAudio(job) : undefined
+  if (currentDeck !== deck || roundViews.get(job.id) !== view || view.version !== version) return
+  const playable = audio?.length ?? 0
+  const count = playable + ' / ' + job.listening.length + ' 套可听'
+  const failed = job.phase === 'failed'
+  const phase = {queued:'待合成',rendering:'正在合成',ready:'可试听',failed:'合成未完成'}[job.phase]
+  view.status.textContent = (phase ? phase + ' · ' : '') + count + (failed && job.error ? ' · ' + job.error : '')
+  view.status.classList.toggle('error',failed)
+  view.retry.hidden = !failed
+
+  if (!playable) return
+  if (!view.rating) {
+    const onSaved = record => {
+      if (deck !== currentDeck) return
+      const key = ratingKey(deck.id,record)
+      deckRatings = deckRatings.filter(item=>ratingKey(deck.id,item) !== key).concat({...record,scope:deck.id})
+      deckProgress()
+    }
+    if (job.trainingReview) {
+      view.rating = trainingReviewForm(job,deck,view,onSaved)
+    } else {
+      const key = JSON.stringify([deck.id,job.id,view.rater])
+      const form = scoresForm(job,audio,{
+        rater:view.rater,previous:deckRatings.find(record=>record.photoId===job.id && record.raterId===view.rater),
+        scope:deck.id,packId:deck.id,urls:view.urls,roundTitle:view.title,onSaved,
+        draft:reviewDrafts.get(key),onDraft:values=>values ? reviewDrafts.set(key,values) : reviewDrafts.delete(key)
+      })
+      view.rating = {form}
+    }
+    view.body.append(view.rating.form)
+  }
+  view.rating.updateAudio?.(audio)
 }
 
 async function renderCard() {
-  const epoch = ++deckRenderEpoch
   const deck = currentDeck
-  const job = deck && deckPhotos[deck.selected]
-  const audio = job && (job.phase === 'ready' || job.trainingReview) ? await getAudio(job) : undefined
-  if (epoch !== deckRenderEpoch) return
+  const group = selectedGroup()
   const target = element('review-detail')
-  target.hidden = !job
-  element('review-empty').hidden = Boolean(job)
+  target.hidden = !group
+  element('review-empty').hidden = Boolean(group)
   cleanup(deckURLs)
+  for (const view of roundViews.values()) cleanup(view.urls)
+  roundViews.clear()
   target.replaceChildren()
-  if (!job) return
-  const heading = node('h3', runTitle(job), {id:'card-title', tabIndex:-1})
-  const row = node('div', undefined, {className:'control-row'})
-  const position = node('p', '第 ' + (deck.selected + 1) + ' / ' + deck.photos.length + ' 张', {className:'muted'})
-  const actions = node('div', undefined, {className:'deck-actions'})
-  for (const [offset, label] of [[-1, '上一张'], [1, '下一张']]) {
-    const index = deck.selected + offset
-    const button = node('button', label, {type:'button', disabled:index < 0 || index >= deck.photos.length})
-    button.addEventListener('click', () => void selectCard(index))
+  if (!group) return
+  const heading = node('h3',group.photo.name,{id:'card-title',tabIndex:-1})
+  const row = node('div',undefined,{className:'control-row'})
+  const position = node('p','第 ' + (group.index + 1) + ' / ' + deckGroups.length + ' 张',{className:'muted'})
+  const actions = node('div',undefined,{className:'deck-actions'})
+  for (const [offset,label] of [[-1,'上一张'],[1,'下一张']]) {
+    const index = group.index + offset
+    const button = node('button',label,{type:'button',disabled:index < 0 || index >= deckGroups.length})
+    button.addEventListener('click',()=>void selectCard(index))
     actions.append(button)
   }
-  row.append(position, actions)
-  target.append(row, heading, photoView(job, deckURLs))
-  if (audio?.length) {
-    const rater = reviewer()
-    const onSaved = record => {
-      if (deck !== currentDeck) return
-      const key = ratingKey(deck.id, record)
-      deckRatings = deckRatings.filter(item => ratingKey(deck.id, item) !== key).concat({...record, scope:deck.id})
+  row.append(position,actions)
+  target.append(row,heading,photoView(group.photo,deckURLs))
+  const rater = reviewer()
+  for (const job of group.rounds) {
+    const title = reviewRoundTitle(group,job)
+    const section = node('section',undefined,{className:'review-round stack'})
+    section.setAttribute('aria-label',title)
+    const status = node('p',undefined,{className:'status'})
+    status.setAttribute('role','status')
+    const retry = node('button','重试本轮',{type:'button',hidden:true})
+    retry.addEventListener('click',()=>{
+      queueReviewRetry(deck,job)
       deckProgress()
-    }
-    target.append(job.trainingReview ? trainingReviewForm(job,audio,deck,rater,onSaved) : scoresForm(job, audio, {
-      rater, previous:deckRatings.find(record => record.photoId === job.id && record.raterId === rater),
-      scope:deck.id, packId:deck.id, urls:deckURLs,
-      onSaved,
-      advance:{
-        label:deck.selected === deck.photos.length - 1 ? '保存并完成' : '保存并下一张',
-        run:async () => {
-          if (deck !== currentDeck || deck.photos[deck.selected] !== job.id || rater !== reviewer()) return
-          if (deck.selected + 1 < deck.photos.length) await selectCard(deck.selected + 1)
-          else status('review-status', currentRatings().length === deck.photos.length
-            ? '这份编配包已全部评完，可以下载结果 ZIP。' : '已到最后一张，可从进度选择尚未评的照片。')
-        }
-      }
-    }))
+      void updateReviewRound(deck,job)
+      void processDeck()
+    })
+    const body = node('div')
+    section.append(node('h4',title),status,retry,body)
+    target.append(section)
+    roundViews.set(job.id,{rater,title,urls:new Set(),status,retry,body,version:0})
   }
-  if (!audio?.length || job.phase === 'failed') {
-    const text = job.phase === 'failed' ? job.error : '试听在合成队列中，准备好后会出现在这里。'
-    target.append(node('p', text, {className:job.phase === 'failed' ? 'error' : 'muted'}))
-    if (job.phase === 'failed') {
-      const retry = node('button', '重试这张', {type:'button'})
-      retry.addEventListener('click', () => {
-        void recordEvent('browser', 'render_retry', 'queued', {packId:deck.id, photoId:job.id, attempt:(job.renderAttempt ?? 0) + 1})
-        job.phase = 'queued'
-        void processDeck()
-      })
-      target.append(retry)
-    }
-  }
+  await Promise.all(group.rounds.map(job=>updateReviewRound(deck,job)))
 }
 
 async function renderTrainingReview(job,deck,update) {
@@ -732,6 +816,7 @@ async function renderTrainingReview(job,deck,update) {
       await putAudio(job,undefined,job.listening.flatMap(entry=>cached.has(entry.id)?[cached.get(entry.id)]:[]))
     } catch (error) { issues.push(item.label+' · '+error.message) }
     update('合成 '+(index+1)+' / '+job.listening.length+' · '+cached.size+' 套可听')
+    await updateReviewRound(deck,job)
   }
   if (issues.length) throw new Error(issues.join('；'))
 }
@@ -742,7 +827,7 @@ async function processDeck() {
   try {
     while (currentDeck) {
       const deck = currentDeck
-      const job = deckPhotos.find(photo => photo.phase === 'queued' || photo.phase === 'rendering')
+      const job = deckPhotos.find(photo => photo?.phase === 'queued' || photo?.phase === 'rendering')
       if (!job) break
       currentRender = {deckId:deck.id, job}
       if (job.phase === 'rendering') void recordEvent('browser', 'render_resume', 'queued', {
@@ -752,9 +837,12 @@ async function processDeck() {
       job.renderAttempt = (job.renderAttempt ?? 0) + 1
       await put('photos', photoKey(deck.id, job.id), job)
       if (currentDeck === deck) deckProgress()
+      await updateReviewRound(deck,job)
       try {
         const update = message => {
-          if (currentDeck === deck) status('review-status', '第 ' + (deck.photos.indexOf(job.id) + 1) + ' 张 · ' + message)
+          if (currentDeck !== deck) return
+          const group = groupByRound.get(job.id)
+          if (group) status('review-status','第 ' + (group.index + 1) + ' 张 · ' + reviewRoundTitle(group,job) + ' · ' + message)
         }
         if (job.trainingReview) await renderTrainingReview(job,deck,update)
         else await renderJob(job,update,deck.id)
@@ -765,10 +853,8 @@ async function processDeck() {
         job.error = error.message
       }
       await put('photos', photoKey(deck.id, job.id), job)
-      if (currentDeck === deck) {
-        deckProgress()
-        if (deck.photos[deck.selected] === job.id) await renderCard()
-      }
+      if (currentDeck === deck) deckProgress()
+      await updateReviewRound(deck,job)
     }
   } catch (error) {
     void recordEvent('browser', 'review_progress_save', 'failed', {packId:currentDeck?.id,
@@ -779,8 +865,8 @@ async function processDeck() {
     renderLoop = false
     currentRender = undefined
     deckProgress()
-    if (currentDeck && deckPhotos.every(job => job.phase === 'ready' || job.phase === 'failed'))
-      status('review-status', deckPhotos.some(job => job.phase === 'failed') ? '队列完成，有照片可重试。' : '本包试听已准备好。')
+    if (currentDeck && deckPhotos.every(job => !job || job.phase === 'ready' || job.phase === 'failed'))
+      status('review-status', deckPhotos.some(job => job?.phase === 'failed') ? '队列完成，有轮次可重试。' : '本包试听已准备好。')
   }
 }
 
@@ -798,15 +884,16 @@ async function openDeck(deck) {
   const ratings = (await all('ratings')).filter(record => record.scope === deck.id)
   if (selection !== deckSelection) return
   currentDeck = deck
-  deckPhotos = photos.map(job => currentRender?.deckId === deck.id && currentRender.job.id === job.id
+  deckPhotos = photos.map(job => currentRender?.deckId === deck.id && currentRender.job.id === job?.id
     ? currentRender.job : job)
+  deckGroups = groupReviewPhotos()
   deckRatings = ratings
   element('review-controls').hidden = false
   deckOptions()
   deckProgress()
-  await put('settings', 'deck', deck.id)
-  await renderCard()
-  void processDeck()
+  const rendered = renderCard()
+  await Promise.all([put('settings', 'deck', deck.id),rendered])
+  if (selection === deckSelection) void processDeck()
 }
 
 async function importReview(event) {
@@ -827,9 +914,11 @@ async function importReview(event) {
     const deck = await importDeck(folder ? files : files[0])
     importedPackId = deck.id
     decks.set(deck.id, deck)
-    await trace.finish('succeeded', {packId:deck.id, photoCount:deck.photos.length, skipped:deck.skipped})
-    status('review-import-status', '导入完成 · ' + deck.photos.length + ' 张。')
     await openDeck(deck)
+    const photoCount = deck === currentDeck ? deckGroups.length : undefined
+    await trace.finish('succeeded', {packId:deck.id,photoCount,roundCount:deck.photos.length,skipped:deck.skipped})
+    status('review-import-status',photoCount === undefined ? '导入完成。'
+      : '导入完成 · ' + photoCount + ' 张 · ' + deck.photos.length + ' 轮。')
   } catch (error) {
     await trace.finish('failed', {packId:importedPackId,
       ...diagnosticFailure(error, folder ? 'folder_import_failed' : 'zip_import_failed')})
@@ -854,12 +943,13 @@ for (const field of ['rater', 'single-rater']) {
   })
 }
 element('retry-renders').addEventListener('click', () => {
+  const deck = currentDeck
   for (const job of deckPhotos) {
-    if (job.phase !== 'failed') continue
-    void recordEvent('browser', 'render_retry', 'queued', {packId:currentDeck.id, photoId:job.id,
-      attempt:(job.renderAttempt ?? 0) + 1})
-    job.phase = 'queued'
+    if (job?.phase !== 'failed') continue
+    queueReviewRetry(deck,job)
+    void updateReviewRound(deck,job)
   }
+  deckProgress()
   void processDeck()
 })
 element('export-ratings').addEventListener('click', event => {
@@ -869,7 +959,7 @@ element('export-ratings').addEventListener('click', event => {
       'Ringo-训练评审结果',{packId:deck.id,scope:'training_review'})
     return
   }
-  const models = new Map(deckPhotos.map(job => [job.id,job.model]))
+  const models = new Map(deckPhotos.filter(Boolean).map(job => [job.id,job.model]))
   const records = currentRatings().map(record => withRatingModel(record,models.get(record.photoId)))
   void withDownload(event.currentTarget, 'review-status',
     () => exportRatings(deck.id, records, deck.photos.length), 'Ringo-听评结果', {packId:deck.id, scope:'review'})

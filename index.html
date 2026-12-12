@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https://*.aliyuncs.com https://maas.qianwenaiapi.com; img-src 'self' blob:; media-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Ringo · 照片编配听评</title>
-  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
 <main>
@@ -72,16 +72,16 @@
         <h2>听评进度</h2>
         <p id="review-progress" class="muted"></p>
         <label>跳到照片<select id="jump"></select></label>
-        <button type="button" id="retry-renders" hidden>重试未合成的照片</button>
+        <button type="button" id="retry-renders" hidden>重试失败的轮次</button>
         <button type="button" class="primary" id="export-ratings" disabled>下载听评结果 ZIP</button>
       </div>
     </aside>
     <section class="panel card" aria-label="照片卡片">
-      <div id="review-empty" class="empty"><h2>导入一份编配包</h2><p>浏览器会逐张合成试听。已有 MP3 的听评包也可以直接打开。</p></div>
+      <div id="review-empty" class="empty"><h2>导入一份编配包</h2><p>浏览器会逐轮合成试听。已有 MP3 的听评包也可以直接打开。</p></div>
       <div id="review-detail" class="stack" hidden></div>
     </section>
   </section>
 </main>
-<script type="module" src="app.js?v=12"></script>
+<script type="module" src="app.js?v=13"></script>
 </body>
 </html>
